@@ -1,8 +1,9 @@
 /**
- * BrandKitSelect — the one brand kit picker on the Generate page (Single, Edit, Batch, Compose).
- * A kit does two jobs, so the picker says which ones apply where: Compose puts the kit's logo,
- * colours and typography into the creative, and in every mode the judges score the result
- * against the kit's rules (its `body`, sent as `criteria`).
+ * BrandKitSelect — the one brand kit picker on the Generate page (Single, Edit, Batch, Compose,
+ * and the Adapt dialog). A kit does two jobs, so the picker says which ones apply where: Compose
+ * puts the kit's logo, colours and typography into the creative, and in every mode the judges
+ * score the result against the kit's rules (its `body`). The kit is sent by id (`brand_kit_id`,
+ * or `style_guideline_id` for Batch) and stored with the image, so re-analysis checks the same kit.
  */
 import { Link } from "@tanstack/react-router";
 import type { StyleGuidelineOut } from "@/lib/api";
@@ -53,6 +54,7 @@ export function BrandKitSelect({
   scope,
   className,
   labelClassName,
+  loading = false,
 }: {
   kits: StyleGuidelineOut[];
   value: string;
@@ -60,6 +62,9 @@ export function BrandKitSelect({
   scope: BrandKitScope;
   className?: string;
   labelClassName?: string;
+  // The kit list is still loading: the picker is disabled so no pick is made before the default
+  // kit is applied.
+  loading?: boolean;
 }) {
   const selected = kits.find((k) => String(k.id) === value);
   const { generation, caption } = SCOPES[scope];
@@ -70,12 +75,12 @@ export function BrandKitSelect({
         {generation && <ScopeChip icon={Sparkles}>Generation</ScopeChip>}
         <ScopeChip icon={ClipboardCheck}>Scoring</ScopeChip>
       </div>
-      <Select value={value} onValueChange={onChange}>
+      <Select value={value} onValueChange={onChange} disabled={loading}>
         <SelectTrigger className="h-8 text-xs">
           {/* Custom trigger label — Radix's SelectValue derives text from a registered
               SelectItemText, which only mounts after the dropdown first opens, and the kit list
               loads async. Rendering the label directly avoids a blank trigger. */}
-          <span>{selected ? kitLabel(selected) : "None"}</span>
+          <span>{loading ? "Loading brand kits…" : selected ? kitLabel(selected) : "None"}</span>
         </SelectTrigger>
         <SelectContent>
           <SelectItem value={NO_KIT} className="text-xs">None</SelectItem>
@@ -87,7 +92,7 @@ export function BrandKitSelect({
         </SelectContent>
       </Select>
       <p className="text-[10px] leading-snug text-muted-foreground">{caption}</p>
-      {kits.length === 0 && (
+      {!loading && kits.length === 0 && (
         <p className="text-[10px] text-muted-foreground">
           No brand kits yet. Create one in <Link to="/settings" className="underline hover:text-foreground">Settings</Link>.
         </p>

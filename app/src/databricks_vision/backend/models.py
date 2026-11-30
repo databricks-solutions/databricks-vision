@@ -86,6 +86,11 @@ class GeneratedImageOut(BaseModel):
     criteria_evaluation: str | None = None
     # Model that produced the image (NULL for rows created before it was recorded).
     image_model: str | None = None
+    # How the image was made and which brand kit it was scored against, so the UI can say what
+    # the verdict checked. brand_kit_name is NULL when there was no kit or it was deleted since.
+    batch_mode: str | None = None
+    brand_kit_id: int | None = None
+    brand_kit_name: str | None = None
 
 
 class ImageVersionOut(BaseModel):

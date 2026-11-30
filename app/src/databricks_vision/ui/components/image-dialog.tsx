@@ -61,6 +61,11 @@ export type ImageDialogImage = {
   criteria_evaluation?: string | null;
   // Model that produced the image; null for older rows, "ingested" for imports.
   image_model?: string | null;
+  // How it was made and the brand kit it was scored against (null when no kit was recorded);
+  // brand_kit_name is null when that kit has since been deleted.
+  batch_mode?: string | null;
+  brand_kit_id?: number | null;
+  brand_kit_name?: string | null;
 };
 
 // The four fixed built-in cells. The 5th cell ("Custom") is rendered dynamically from
@@ -76,6 +81,25 @@ function metricColor(score: number): string {
   if (score >= 4) return "bg-green-500/15 text-green-700 dark:text-green-400 border-green-500/30";
   if (score >= 3) return "bg-yellow-500/15 text-yellow-700 dark:text-yellow-400 border-yellow-500/30";
   return "bg-red-500/15 text-red-700 dark:text-red-400 border-red-500/30";
+}
+
+// What the judges' verdict and conflicts list checked. Compose images are also checked against
+// Compose's own rules (exact copy, unaltered logo, matching products), with or without a kit.
+// Images made before the kit was recorded for every mode have no kit id, so they get the plain
+// label.
+function verdictLabels(img: ImageDialogImage): { verdict: string; conflicts: string } {
+  const compose = img.batch_mode === "compose";
+  if (img.brand_kit_id == null) {
+    // New Compose images without a kit have no conflicts; only older ones can show this list.
+    return compose
+      ? { verdict: "Compose checks", conflicts: "Conflicts" }
+      : { verdict: "Brand kit rules", conflicts: "Brand kit conflicts" };
+  }
+  const kit = img.brand_kit_name ? ` · ${img.brand_kit_name}` : " (kit deleted)";
+  return {
+    verdict: `${compose ? "Brand kit rules and Compose checks" : "Brand kit rules"}${kit}`,
+    conflicts: "Brand kit conflicts",
+  };
 }
 
 function imageSrc(img: ImageDialogImage): string {
@@ -242,6 +266,7 @@ export function ImageDialog({ image, open, onClose, onDeleted, onFindSimilar }: 
   const src = imageSrc(image);
   // Vector (SVG) rows skip the raster pipeline: no edit / analyze / compose / adapt.
   const isVector = image.volume_path?.toLowerCase().endsWith(".svg") ?? false;
+  const labels = verdictLabels(image);
 
   return (
     <>
@@ -347,7 +372,7 @@ export function ImageDialog({ image, open, onClose, onDeleted, onFindSimilar }: 
                         )}
                         {brand.length > 0 && (
                           <div>
-                            <p className="text-[10px] uppercase tracking-wide text-red-600 dark:text-red-400">Brand kit conflicts</p>
+                            <p className="text-[10px] uppercase tracking-wide text-red-600 dark:text-red-400">{labels.conflicts}</p>
                             <ul className="list-disc list-inside text-foreground">
                               {brand.map((s, i) => <li key={i}>{s}</li>)}
                             </ul>
@@ -376,8 +401,8 @@ export function ImageDialog({ image, open, onClose, onDeleted, onFindSimilar }: 
               })()}
               {image.criteria_evaluation && (
                 <div>
-                  {/* The judges' verdict on the brand kit's rules (sent as `criteria`). */}
-                  <p className="font-medium text-muted-foreground mb-1">Brand kit rules</p>
+                  {/* The judges' verdict on the brand kit's rules and, for Compose, its checks. */}
+                  <p className="font-medium text-muted-foreground mb-1">{labels.verdict}</p>
                   <p className="text-foreground text-xs whitespace-pre-line">{image.criteria_evaluation}</p>
                 </div>
               )}

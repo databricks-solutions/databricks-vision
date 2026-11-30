@@ -142,7 +142,8 @@ function EvalCriteriaTab() {
       <p className="text-sm text-muted-foreground">
         These five criteria score every generated image (shown as the metric grid on each image).
         They apply with or without a brand kit; a kit's rules are judged separately and shown as
-        Brand kit rules in the image details. Edit the instructions to tune scoring; the Custom criterion is yours to define and is off
+        Brand kit rules in the image details. Compose images are also checked for exact copy, an
+        unaltered logo and matching products, shown as Compose checks. Edit the instructions to tune scoring; the Custom criterion is yours to define and is off
         until you enable it. Keep the <code className="text-xs bg-muted px-1 py-0.5 rounded">{"{{ trace }}"}</code> placeholder
         in the instructions — it's how the judge sees the generated image.
       </p>
@@ -293,8 +294,9 @@ function StyleGuidelinesTab() {
             </li>
             <li>
               <span className="font-medium text-foreground">The judges</span> score images against
-              its rules wherever the kit is selected: Single, Edit, Adapt, Batch and Compose. The
-              rules don't change what's generated.
+              its rules. Single, Edit, Compose and Adapt images are scored when they're generated,
+              Batch images when you run Analyze Images. Re-analysis uses the kit's current rules and
+              never erases an existing verdict. The rules don't change what's generated.
             </li>
           </ul>
           <p>Mark one kit as default to pre-select it on the Generate page.</p>
@@ -410,7 +412,10 @@ function StyleGuidelinesTab() {
       <Dialog open={deleting !== null} onOpenChange={(o) => !o && setDeleting(null)}>
         <DialogContent>
           <DialogTitle>Delete brand kit "{deleting?.name}"?</DialogTitle>
-          <DialogDescription>This will not affect existing images. Cannot be undone.</DialogDescription>
+          <DialogDescription>
+            Images already scored against this kit keep their verdict. New images and re-analysis
+            won't use it. Cannot be undone.
+          </DialogDescription>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeleting(null)}>Cancel</Button>
             <Button
@@ -507,8 +512,9 @@ function GuidelineDialog({
               className="resize-y text-xs font-mono"
             />
             <p className="text-[11px] text-muted-foreground">
-              Every image made with this kit is scored against these rules, in every mode. They don't
-              change what's generated.
+              Single, Edit, Compose and Adapt images made with this kit are scored against these rules
+              when they're generated, Batch images when you run Analyze Images. Re-analysis uses the
+              current rules. They don't change what's generated.
             </p>
           </div>
           <div className="space-y-1.5">

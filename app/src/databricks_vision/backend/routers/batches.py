@@ -184,9 +184,13 @@ def get_batch_detail(batch_id: str, db: Dependencies.DB):
                   g.error_message, g.volume_path, g.variation_label,
                   g.input_image_path, g.description, g.tags, g.thumbnail_path,
                   g.evaluation, g.metrics, g.missing_elements, g.safety_flags,
-                  g.brand_conflicts, g.improved_prompt, g.criteria_evaluation,
+                  g.brand_conflicts, g.improved_prompt, g.criteria_evaluation, g.image_model,
+                  br.batch_mode, br.folder,
+                  br.style_guideline_id AS brand_kit_id, sg.name AS brand_kit_name,
                   COALESCE(v.max_ver, 0) AS version_count
            FROM generated_images g
+           JOIN batch_runs br ON br.batch_id = g.batch_id
+           LEFT JOIN style_guidelines sg ON sg.id = br.style_guideline_id
            LEFT JOIN (
                SELECT batch_id, image_id, MAX(version) AS max_ver
                FROM image_versions

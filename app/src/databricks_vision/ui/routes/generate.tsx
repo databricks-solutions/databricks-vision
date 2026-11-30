@@ -282,7 +282,7 @@ function GeneratePage() {
   const folders = foldersData?.data ?? [];
 
   // Brand kits (stored as style guidelines; managed in /settings)
-  const { data: guidelinesData } = useListStyleGuidelines();
+  const { data: guidelinesData, isLoading: kitsLoading } = useListStyleGuidelines();
   const guidelines = guidelinesData?.data ?? [];
 
   // Image model — one pick shared by Single / Edit / Batch, remembered per browser. Falls
@@ -425,8 +425,9 @@ function GeneratePage() {
     if (dflt) setBrandKitId(String(dflt.id));
   }, [guidelines]);
   const brandKit = guidelines.find((g) => String(g.id) === brandKitId);
-  // Outside Compose only the kit's rules are used: the judges score against them as `criteria`.
-  const kitRules = brandKit?.body?.trim() ?? "";
+  // Sent as `brand_kit_id` and stored with the image: the judges score it against the kit's
+  // rules, now and on re-analysis. Outside Compose, generation itself is unchanged.
+  const brandKitFormId = brandKit ? String(brandKit.id) : "";
   const [n, setN] = useState(1);
   const [uploadedImages, setUploadedImages] = useState<File[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -650,8 +651,7 @@ function GeneratePage() {
     if (mode === "single" || mode === "edit") {
       formData.set("background", transparent ? "transparent" : "auto");
     }
-    // The brand kit's rules go to the judges as `criteria`; they don't change generation.
-    if ((mode === "single" || mode === "edit") && kitRules) formData.set("criteria", kitRules);
+    if ((mode === "single" || mode === "edit") && brandKitFormId) formData.set("brand_kit_id", brandKitFormId);
 
     const url = mode === "single" ? "/api/generate" : "/api/edit";
     if (mode !== "single") {
@@ -664,7 +664,7 @@ function GeneratePage() {
     }
 
     runStream(url, formData, n);
-  }, [prompt, n, folder, quality, size, outputFormat, imageModelId, singleModel, complexity, transparent, kitRules, mode, uploadedImages, sourceBatchId, sourceImageId, runStream, runSvg]);
+  }, [prompt, n, folder, quality, size, outputFormat, imageModelId, singleModel, complexity, transparent, brandKitFormId, mode, uploadedImages, sourceBatchId, sourceImageId, runStream, runSvg]);
 
   const handleComposeSubmit = useCallback((formData: FormData, count: number) => {
     runStream("/api/compose", formData, count);
@@ -689,11 +689,11 @@ function GeneratePage() {
       formData.set("folder", adaptSource.folder ?? folder);
     }
     if (imageModelId) formData.set("image_model", imageModelId);
-    if (kitRules) formData.set("criteria", kitRules);
+    if (brandKitFormId) formData.set("brand_kit_id", brandKitFormId);
     const labels = formats.map((key) => formatPresets.find((p) => p.key === key)?.label ?? key);
     setAdaptOpen(false);
     runStream("/api/adapt", formData, formats.length, labels);
-  }, [adaptSource, folder, imageModelId, kitRules, formatPresets, runStream]);
+  }, [adaptSource, folder, imageModelId, brandKitFormId, formatPresets, runStream]);
 
   const updateVariationLabel = useCallback((index: number, label: string) => {
     setVariations((prev) =>
@@ -1272,7 +1272,10 @@ function GeneratePage() {
         open={adaptOpen}
         onOpenChange={setAdaptOpen}
         onAdapt={handleAdapt}
-        kit={brandKit}
+        kits={guidelines}
+        kitId={brandKitId}
+        onKitChange={setBrandKitId}
+        kitsLoading={kitsLoading}
       />
     </div>
   );
