@@ -63,6 +63,7 @@ export interface Body_analyzeGalleryImages {
 }
 export interface Body_editImages {
     background?: string;
+    brand_kit_id?: string;
     complexity?: string;
     folder?: string;
     image_model?: string;
@@ -78,8 +79,8 @@ export interface Body_editImages {
 }
 export interface Body_generateImages {
     background?: string;
+    brand_kit_id?: string;
     complexity?: string;
-    criteria?: string;
     folder?: string;
     image_model?: string;
     n?: number;
@@ -135,7 +136,10 @@ export interface FolderOut {
 }
 export interface GeneratedImageOut {
     batch_id: string;
+    batch_mode?: string | null;
     brand_conflicts?: string[];
+    brand_kit_id?: number | null;
+    brand_kit_name?: string | null;
     criteria_evaluation?: string | null;
     description?: string | null;
     error_message?: string | null;

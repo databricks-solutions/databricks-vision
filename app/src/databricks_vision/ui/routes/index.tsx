@@ -146,6 +146,9 @@ function GalleryPage() {
       brand_conflicts: fresh.brand_conflicts ?? [],
       improved_prompt: fresh.improved_prompt,
       criteria_evaluation: fresh.criteria_evaluation,
+      batch_mode: fresh.batch_mode,
+      brand_kit_id: fresh.brand_kit_id,
+      brand_kit_name: fresh.brand_kit_name,
     };
   })();
   const setDialogImage = (img: ImageDialogImage | null) =>

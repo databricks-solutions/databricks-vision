@@ -392,11 +392,16 @@ class ImageEvaluator:
         image_bytes: bytes,
         prompt: str,
         criteria: str | None = None,
+        brand_rules: bool = True,
     ) -> "ImageAnalysis":
         """Trace the analysis, run the judges on that trace, and return an ImageAnalysis whose
         scoring fields are overwritten with judge values. Enrichment fields (description, tags,
         missing_or_wrong_elements, improved_prompt, criteria_evaluation) are kept from the
         structured call. Feedbacks are logged to the trace for the experiment UI.
+
+        `brand_rules` says whether `criteria` includes a brand kit's rules. Without them (e.g.
+        Compose's own checks alone) the brand-conflict judge is skipped and brand_conflicts is
+        left empty: there is no brand to conflict with.
 
         Raises on failure — callers fall back to plain analyzer.analyze().
         """
@@ -424,15 +429,16 @@ class ImageEvaluator:
         trace = await asyncio.to_thread(_flush_and_fetch)
         judge_inputs = self._judge_inputs(prompt, criteria)
 
-        # The 5-cell grid judges are the enabled criterion keys. brand_conflict /
-        # criteria_adherence run only when the caller supplied style criteria.
+        # The 5-cell grid judges are the enabled criterion keys. criteria_adherence runs when the
+        # caller supplied criteria; brand_conflict only when those include a brand kit's rules.
         # Only run keys that actually have a built judge: build_judges drops a criterion whose
         # make_judge failed (per-criterion isolation), so indexing self._judges by every enabled
         # key would KeyError and sink ALL scoring — defeating that isolation.
         active = [c["key"] for c in self._criteria
                   if c.get("enabled", True) and c["key"] in self._judges]
         if criteria:
-            active += [n for n in ("brand_conflict", "criteria_adherence") if n in self._judges]
+            extra = ("brand_conflict", "criteria_adherence") if brand_rules else ("criteria_adherence",)
+            active += [n for n in extra if n in self._judges]
 
         results = await asyncio.gather(
             *[self._run_judge(self._judges[n], trace, judge_inputs) for n in active]
@@ -453,6 +459,9 @@ class ImageEvaluator:
                 logger.warning("log_feedback(%s) failed: %s", name, exc)
 
         merged = self._merge(analysis, feedbacks)
+        if not brand_rules:
+            # The structured call can still list "brand conflicts" against non-brand criteria.
+            merged.brand_conflicts = []
 
         # Rule: anything with issues gets an improved prompt. The structured analyzer only
         # returns a rewrite for images it deems clearly off-spec, so a middling image (a weak

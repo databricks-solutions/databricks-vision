@@ -34,7 +34,7 @@ from ..core._image_validation import (
     validate_tool_request,
 )
 from ..models import StyleGuidelineOut
-from .style_guidelines import get_brand_kit, read_logo
+from .style_guidelines import ScoringCriteria, get_brand_kit, read_logo, scoring_criteria
 from .volumes import read_volume_image
 
 if TYPE_CHECKING:
@@ -103,7 +103,8 @@ async def _save_and_analyze(
     folder: str,
     mode: str,
     tool_meta: dict[str, str],
-    criteria: str | None = None,
+    scoring: ScoringCriteria = ScoringCriteria(),
+    brand_kit_id: int | None = None,
     title: str | None = None,
 ) -> None:
     """Background task: write the gallery row immediately, then run the analyzer
@@ -115,7 +116,9 @@ async def _save_and_analyze(
 
     `mode` ("single" | "edit" | "compose" | "adapt") is recorded as batch_runs.batch_mode.
     `tool_meta` (image_model, size, quality, output_format, background) is recorded on
-    the batch_runs row so "regenerate" replays the same settings. `title` names the gallery
+    the batch_runs row so "regenerate" replays the same settings. `brand_kit_id` is recorded as
+    batch_runs.style_guideline_id so re-analysis scores against the same kit; `scoring` is what
+    the judges check now (see style_guidelines.scoring_criteria). `title` names the gallery
     row and file when the prompt is a long generated one (Compose / Adapt).
     """
     import logging
@@ -148,11 +151,11 @@ async def _save_and_analyze(
                 """INSERT INTO batch_runs
                    (batch_id, batch_name, batch_mode, status, created_at,
                     total_images, successful_images, output_volume_path, folder,
-                    image_model, size, quality, output_format, background)
-                   VALUES (%s, %s, %s, 'completed', NOW(), 1, 1, %s, %s, %s, %s, %s, %s, %s)""",
+                    image_model, size, quality, output_format, background, style_guideline_id)
+                   VALUES (%s, %s, %s, 'completed', NOW(), 1, 1, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (batch_id, (title or prompt)[:100], mode, f"{cfg.vision_volume}/{folder}/{batch_id}", folder,
                  tool_meta["image_model"], tool_meta["size"], tool_meta["quality"],
-                 tool_meta["output_format"], tool_meta["background"]),
+                 tool_meta["output_format"], tool_meta["background"], brand_kit_id),
             )
             _pg_execute(
                 pool,
@@ -180,10 +183,15 @@ async def _save_and_analyze(
         async def _score():
             if evaluator is not None:
                 try:
-                    return await evaluator.score_image(analyzer, image_bytes, prompt, criteria)
+                    return await evaluator.score_image(
+                        analyzer, image_bytes, prompt, scoring.criteria, brand_rules=scoring.brand_rules,
+                    )
                 except Exception as exc:
                     log.warning("MLflow eval failed for single-gen %s; falling back to analyzer: %s", batch_id, exc)
-            return await analyzer.analyze(image_bytes, gen_prompt=prompt, criteria=criteria)
+            fallback = await analyzer.analyze(image_bytes, gen_prompt=prompt, criteria=scoring.criteria)
+            if not scoring.brand_rules:
+                fallback.brand_conflicts = []
+            return fallback
 
         analyze_task = asyncio.create_task(_score())
         embed_task = asyncio.create_task(asyncio.to_thread(vw.embed_image, image_bytes))
@@ -260,7 +268,8 @@ async def _relay_events(
     mode: str,
     prompt_for: Callable[[int], str],
     meta_for: Callable[[int], dict[str, str]],
-    criteria: str | None,
+    scoring: ScoringCriteria,
+    brand_kit_id: int | None,
     title_for: Callable[[int], str | None] = lambda _: None,
 ) -> AsyncIterator[dict]:
     """Relay ImageGen events as SSE (partial / done / error, then complete) and persist each
@@ -277,8 +286,8 @@ async def _relay_events(
             yield _sse("done", index=event.index, image_b64=event.bytes_b64)
             spawn_bg(_save_and_analyze(
                 request, user_ws, analyzer, base64.b64decode(event.bytes_b64), ext,
-                prompt_for(event.index), folder, mode, meta_for(event.index), criteria,
-                title_for(event.index),
+                prompt_for(event.index), folder, mode, meta_for(event.index),
+                scoring=scoring, brand_kit_id=brand_kit_id, title=title_for(event.index),
             ))
             completed += 1
         elif event.type == "error":
@@ -330,13 +339,14 @@ async def generate_images(
     size: str = Form("1024x1024"),
     output_format: str = Form("png"),
     background: str = Form("auto"),
-    criteria: str = Form(""),
+    brand_kit_id: str = Form(""),  # the Brand kit picker; "" = none
     image_model: str = Form(""),
     complexity: str = Form(""),
 ):
     image_model = image_model or request.app.state.config.image_model
     validate_raster_format(output_format)
     effective_model = validate_tool_request(image_model, background, quality, size, complexity)
+    kit_id, kit = _brand_kit_for(request, brand_kit_id)
 
     image_gen = get_image_gen(request, image_model)
     tool_overrides = {
@@ -355,7 +365,7 @@ async def generate_images(
     return EventSourceResponse(_relay_events(
         request, events, ext=_OUTPUT_FORMAT_TO_EXT.get(output_format, ".png"), folder=folder,
         mode="single", prompt_for=lambda _: prompt, meta_for=lambda _: tool_meta,
-        criteria=criteria.strip() or None,
+        scoring=scoring_criteria(kit.body if kit else None, "single"), brand_kit_id=kit_id,
     ))
 
 
@@ -399,7 +409,7 @@ async def edit_images(
     output_format: str = Form("png"),
     input_fidelity: str = Form("high"),
     background: str = Form("auto"),
-    criteria: str = Form(""),
+    brand_kit_id: str = Form(""),  # the Brand kit picker; "" = none
     images: list[UploadFile] = Form(default=[]),
     # `source_*` are accepted for FE compat but no longer used — every edit creates its
     # own gallery row. We keep the params so older form payloads don't 422; we may revive
@@ -412,6 +422,7 @@ async def edit_images(
     image_model = image_model or request.app.state.config.image_model
     validate_raster_format(output_format)
     effective_model = validate_tool_request(image_model, background, quality, size, complexity)
+    kit_id, kit = _brand_kit_for(request, brand_kit_id)
 
     image_gen = get_image_gen(request, image_model)
     image_bytes_list = await _read_uploads(images)
@@ -438,7 +449,7 @@ async def edit_images(
     return EventSourceResponse(_relay_events(
         request, events, ext=_OUTPUT_FORMAT_TO_EXT.get(output_format, ".png"), folder=folder,
         mode="edit", prompt_for=lambda _: prompt, meta_for=lambda _: tool_meta,
-        criteria=criteria.strip() or None,
+        scoring=scoring_criteria(kit.body if kit else None, "edit"), brand_kit_id=kit_id,
     ))
 
 
@@ -454,11 +465,6 @@ _COMPOSE_ROLES = {
              "its objects or text.",
 }
 _MAX_PRODUCTS = 3
-# Judged alongside the brand kit's own rules (criteria_adherence / brand_conflict judges).
-_COMPOSE_CHECKS = (
-    "All quoted copy is rendered exactly as written (same words, spelling and capitalisation) "
-    "with no extra text; the logo appears unaltered and legible; products match their references."
-)
 
 
 def _format_preset(key: str) -> dict:
@@ -519,6 +525,13 @@ def _parse_brand_kit_id(raw: str) -> int | None:
         raise HTTPException(400, f"brand_kit_id must be an integer; got {raw!r}")
 
 
+def _brand_kit_for(request: Request, raw: str) -> tuple[int | None, StyleGuidelineOut | None]:
+    """Parse and look up the Brand kit picker's value (400 if malformed, 404 if unknown)."""
+    kit_id = _parse_brand_kit_id(raw)
+    kit = get_brand_kit(request.app.state.db_pool, kit_id) if kit_id is not None else None
+    return kit_id, kit
+
+
 @router.post("/compose", operation_id="composeImages")
 async def compose_images(
     request: Request,
@@ -544,8 +557,9 @@ async def compose_images(
 ):
     """Compose a marketing creative (poster / social post / banner) from role-tagged reference
     images — background, up to 3 products, logo, style reference — plus exact copy. A brand kit
-    supplies the logo (unless one is uploaded), palette and typography, and its rules become the
-    judges' criteria. Each slot is an upload or a /Volumes path picked in the volume browser."""
+    supplies the logo (unless one is uploaded), palette and typography, and the judges score its
+    rules alongside Compose's own checks. Each slot is an upload or a /Volumes path picked in the
+    volume browser."""
     fmt = _format_preset(format)
     image_model = image_model or request.app.state.config.image_model
     if not complexity and MODEL_PRESETS.get(image_model, {}).get("supports_complexity"):
@@ -553,8 +567,7 @@ async def compose_images(
     validate_raster_format(output_format)
     effective_model = validate_tool_request(image_model, "auto", quality, fmt["size"], complexity)
 
-    kit_id = _parse_brand_kit_id(brand_kit_id)
-    kit = get_brand_kit(request.app.state.db_pool, kit_id) if kit_id is not None else None
+    kit_id, kit = _brand_kit_for(request, brand_kit_id)
     ws = _get_user_ws_from_request(request)
 
     slots: list[tuple[str, bytes]] = []
@@ -594,7 +607,6 @@ async def compose_images(
         "image_model": effective_model, "size": fmt["size"], "quality": quality,
         "output_format": output_format, "background": "auto",
     }
-    criteria = "\n\n".join(part for part in ((kit.body.strip() if kit else ""), _COMPOSE_CHECKS) if part)
     title = f"{headline.strip() or 'Compose'} · {fmt['label']}"
 
     events = get_image_gen(request, image_model).stream_edit(
@@ -603,7 +615,9 @@ async def compose_images(
     return EventSourceResponse(_relay_events(
         request, events, ext=_OUTPUT_FORMAT_TO_EXT.get(output_format, ".png"), folder=folder,
         mode="compose", prompt_for=lambda _: prompt, meta_for=lambda _: tool_meta,
-        criteria=criteria, title_for=lambda _: title,
+        # The kit's rules plus Compose's own checks (copy, logo, products).
+        scoring=scoring_criteria(kit.body if kit else None, "compose"), brand_kit_id=kit_id,
+        title_for=lambda _: title,
     ))
 
 
@@ -628,7 +642,7 @@ async def adapt_to_formats(
     quality: str = Form("auto"),
     output_format: str = Form("png"),
     image_model: str = Form(""),
-    criteria: str = Form(""),
+    brand_kit_id: str = Form(""),  # the Brand kit picker; "" = none
 ):
     """Adapt a finished creative to several marketing formats in one go: one edit per format,
     run concurrently and streamed as one SSE stream whose event index is the format's position
@@ -644,6 +658,7 @@ async def adapt_to_formats(
     effective_model = image_model
     for fmt in presets:
         effective_model = validate_tool_request(image_model, "auto", quality, fmt["size"], complexity)
+    kit_id, kit = _brand_kit_for(request, brand_kit_id)
 
     if source is not None:
         source_bytes = await source.read()
@@ -680,7 +695,7 @@ async def adapt_to_formats(
     return EventSourceResponse(_relay_events(
         request, _merge_streams(streams), ext=_OUTPUT_FORMAT_TO_EXT.get(output_format, ".png"),
         folder=folder, mode="adapt", prompt_for=lambda i: prompts[i], meta_for=lambda i: metas[i],
-        criteria=criteria.strip() or None,
+        scoring=scoring_criteria(kit.body if kit else None, "adapt"), brand_kit_id=kit_id,
         title_for=lambda i: f"{source_name} · {presets[i]['label']}",
     ))
 

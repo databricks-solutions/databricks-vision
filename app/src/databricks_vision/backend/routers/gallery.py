@@ -18,6 +18,7 @@ from ..core._background import spawn_bg
 from ..core._eval import metrics_json
 from ..core._image_gen_dep import get_sp_token
 from ..models import FolderCreate, FolderOut, GeneratedImageOut
+from .style_guidelines import ScoringCriteria, batch_scoring_criteria
 
 router = APIRouter(tags=["gallery"])
 
@@ -27,7 +28,7 @@ SINGLE_IMAGE_MODES = ("single", "edit", "compose", "adapt", "vector")
 _SINGLE_IMAGE_MODES_SQL = ", ".join(f"'{m}'" for m in SINGLE_IMAGE_MODES)  # constants only
 
 
-def _pg_fetch(pool: ConnectionPool, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+def _pg_fetch(pool: ConnectionPool, sql: str, params: tuple | dict = ()) -> list[dict[str, Any]]:
     with pool.connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(sql, params)
@@ -36,39 +37,78 @@ def _pg_fetch(pool: ConnectionPool, sql: str, params: tuple = ()) -> list[dict[s
     return [dict(r) for r in rows]
 
 
-def _pg_execute(pool: ConnectionPool, sql: str, params: tuple = ()) -> None:
+def _pg_execute(pool: ConnectionPool, sql: str, params: tuple | dict = ()) -> None:
     with pool.connection() as conn:
         conn.execute(sql, params)
         conn.commit()
 
 
-async def _score_or_analyze(request: Request, analyzer, image_bytes: bytes, prompt, criteria=None):
+async def _score_or_analyze(
+    request: Request, analyzer, image_bytes: bytes, prompt, scoring: ScoringCriteria = ScoringCriteria(),
+):
     """Score an image, preferring the MLflow ImageEvaluator (traced + make_judge scoring),
     falling back to the plain structured analyzer when eval is disabled or the judges fail.
-    Returns an ImageAnalysis. Used by the backfill / analyze / import endpoints."""
+    Returns an ImageAnalysis. Used by the backfill / analyze / import endpoints. `scoring` is
+    what the judges check beyond the metric grid (see style_guidelines.scoring_criteria)."""
     evaluator = getattr(request.app.state, "image_evaluator", None)
     if evaluator is not None:
         try:
-            return await evaluator.score_image(analyzer, image_bytes, prompt or "", criteria)
+            return await evaluator.score_image(
+                analyzer, image_bytes, prompt or "", scoring.criteria, brand_rules=scoring.brand_rules,
+            )
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("MLflow eval failed; falling back to analyzer: %s", exc)
-    return await analyzer.analyze(image_bytes, gen_prompt=prompt, criteria=criteria)
+    analysis = await analyzer.analyze(image_bytes, gen_prompt=prompt, criteria=scoring.criteria)
+    if not scoring.brand_rules:
+        analysis.brand_conflicts = []
+    return analysis
+
+
+# Re-analysis never erases a kit verdict. Brand conflicts are replaced only when this run had a
+# kit's rules to check, and the verdict text when it had kit rules or the image has none yet
+# (e.g. Compose checks on a first analysis). So images made before kits were recorded, or whose
+# kit was since deleted, keep the verdict they were given.
+_KIT_VERDICT_SET = """
+    brand_conflicts = CASE WHEN %(brand_rules)s THEN %(brand_conflicts)s::jsonb ELSE brand_conflicts END,
+    criteria_evaluation = CASE WHEN %(brand_rules)s OR COALESCE(criteria_evaluation, '') = ''
+                               THEN %(criteria_evaluation)s ELSE criteria_evaluation END
+"""
+
+
+def _analysis_params(analysis, scoring: ScoringCriteria) -> dict:
+    """Named SQL parameters for writing an ImageAnalysis back (see _KIT_VERDICT_SET)."""
+    return {
+        "description": analysis.description,
+        "tags": json.dumps(analysis.tags),
+        "evaluation": analysis.evaluation,
+        "metrics": metrics_json(analysis),
+        "missing_elements": json.dumps(analysis.missing_or_wrong_elements),
+        "safety_flags": json.dumps(analysis.safety_flags),
+        "improved_prompt": analysis.improved_prompt,
+        "brand_conflicts": json.dumps(analysis.brand_conflicts),
+        "criteria_evaluation": analysis.criteria_evaluation,
+        "brand_rules": scoring.brand_rules,
+    }
 
 
 # --- Images (unified: batch + single) ---
 
-_GALLERY_SELECT = """
+# One image with its batch's mode, folder and brand kit. The kit name is NULL when no kit was
+# used or it has since been deleted (brand_kit_id still says which one it was).
+_IMAGE_SELECT = """
     SELECT g.id, g.batch_id, g.image_name, g.prompt, g.status,
            g.error_message, g.volume_path, g.variation_label,
            g.input_image_path, g.description, g.tags, g.thumbnail_path,
            g.evaluation, g.metrics, g.missing_elements, g.safety_flags,
            g.brand_conflicts, g.improved_prompt, g.criteria_evaluation, g.image_model,
-           br.batch_mode, br.batch_name, br.folder, br.created_at
+           br.batch_mode, br.batch_name, br.folder, br.created_at,
+           br.style_guideline_id AS brand_kit_id, sg.name AS brand_kit_name
     FROM generated_images g
     JOIN batch_runs br ON br.batch_id = g.batch_id
-    WHERE g.status = 'success'
+    LEFT JOIN style_guidelines sg ON sg.id = br.style_guideline_id
 """
+_GALLERY_SELECT = _IMAGE_SELECT + "WHERE g.status = 'success'"
 
 
 @router.get("/gallery", response_model=list[GeneratedImageOut], operation_id="listGalleryImages")
@@ -333,6 +373,9 @@ async def analyze_images(
 
     if not rows:
         raise HTTPException(200, "All images already analyzed and evaluated")
+    # The brand kit recorded on the batch run (picked on the Batch form): the judges score each
+    # image against its current rules.
+    scoring = batch_scoring_criteria(pool, batch_id)
 
     async def event_generator():
         total = len(rows)
@@ -348,7 +391,9 @@ async def analyze_images(
                 resp = ws.files.download(volume_path)
                 image_bytes = resp.contents.read()
 
-                analyze_task = asyncio.create_task(_score_or_analyze(request, analyzer, image_bytes, row.get("prompt")))
+                analyze_task = asyncio.create_task(
+                    _score_or_analyze(request, analyzer, image_bytes, row.get("prompt"), scoring)
+                )
                 embed_task = asyncio.create_task(asyncio.to_thread(vw.embed_image, image_bytes))
                 analysis = await analyze_task
                 try:
@@ -365,34 +410,25 @@ async def analyze_images(
 
                 _pg_execute(
                     pool,
-                    """UPDATE generated_images SET
-                          description = %s,
-                          tags = %s::jsonb,
-                          thumbnail_path = %s,
-                          evaluation = %s,
-                          metrics = %s::jsonb,
-                          missing_elements = %s::jsonb,
-                          safety_flags = %s::jsonb,
-                          brand_conflicts = %s::jsonb,
-                          improved_prompt = %s,
-                          criteria_evaluation = %s,
-                          embedding = COALESCE(%s::vector, embedding)
-                       WHERE batch_id = %s AND id = %s""",
-                    (
-                        analysis.description,
-                        json.dumps(analysis.tags),
-                        thumbnail_path,
-                        analysis.evaluation,
-                        metrics_json(analysis),
-                        json.dumps(analysis.missing_or_wrong_elements),
-                        json.dumps(analysis.safety_flags),
-                        json.dumps(analysis.brand_conflicts),
-                        analysis.improved_prompt,
-                        analysis.criteria_evaluation,
-                        embedding,
-                        row["batch_id"],
-                        row["id"],
-                    ),
+                    f"""UPDATE generated_images SET
+                          description = %(description)s,
+                          tags = %(tags)s::jsonb,
+                          thumbnail_path = %(thumbnail_path)s,
+                          evaluation = %(evaluation)s,
+                          metrics = %(metrics)s::jsonb,
+                          missing_elements = %(missing_elements)s::jsonb,
+                          safety_flags = %(safety_flags)s::jsonb,
+                          improved_prompt = %(improved_prompt)s,
+                          embedding = COALESCE(%(embedding)s::vector, embedding),
+                          {_KIT_VERDICT_SET}
+                       WHERE batch_id = %(batch_id)s AND id = %(id)s""",
+                    {
+                        **_analysis_params(analysis, scoring),
+                        "thumbnail_path": thumbnail_path,
+                        "embedding": embedding,
+                        "batch_id": row["batch_id"],
+                        "id": row["id"],
+                    },
                 )
 
                 analyzed += 1
@@ -463,7 +499,12 @@ async def analyze_single_image(
     except Exception as exc:
         raise HTTPException(500, f"Failed to download image: {exc}") from exc
 
-    analyze_task = asyncio.create_task(_score_or_analyze(request, analyzer, image_bytes, row.get("prompt")))
+    # Every mode records its brand kit on batch_runs, so re-analysis checks the same kit (with
+    # its current rules) and, for Compose, the same Compose checks as at generation.
+    scoring = batch_scoring_criteria(pool, batch_id)
+    analyze_task = asyncio.create_task(
+        _score_or_analyze(request, analyzer, image_bytes, row.get("prompt"), scoring)
+    )
     embed_task = asyncio.create_task(asyncio.to_thread(vw.embed_image, image_bytes))
 
     analysis = embedding = None
@@ -479,39 +520,21 @@ async def analyze_single_image(
 
     _pg_execute(
         pool,
-        """UPDATE generated_images SET
-              description = %s,
-              tags = %s::jsonb,
-              evaluation = %s,
-              metrics = %s::jsonb,
-              missing_elements = %s::jsonb,
-              safety_flags = %s::jsonb,
-              brand_conflicts = %s::jsonb,
-              improved_prompt = %s,
-              criteria_evaluation = %s,
-              embedding = COALESCE(%s::vector, embedding)
-           WHERE batch_id = %s AND id = %s""",
-        (
-            analysis.description,
-            json.dumps(analysis.tags),
-            analysis.evaluation,
-            metrics_json(analysis),
-            json.dumps(analysis.missing_or_wrong_elements),
-            json.dumps(analysis.safety_flags),
-            json.dumps(analysis.brand_conflicts),
-            analysis.improved_prompt,
-            analysis.criteria_evaluation,
-            embedding,
-            batch_id,
-            image_id,
-        ),
+        f"""UPDATE generated_images SET
+              description = %(description)s,
+              tags = %(tags)s::jsonb,
+              evaluation = %(evaluation)s,
+              metrics = %(metrics)s::jsonb,
+              missing_elements = %(missing_elements)s::jsonb,
+              safety_flags = %(safety_flags)s::jsonb,
+              improved_prompt = %(improved_prompt)s,
+              embedding = COALESCE(%(embedding)s::vector, embedding),
+              {_KIT_VERDICT_SET}
+           WHERE batch_id = %(batch_id)s AND id = %(id)s""",
+        {**_analysis_params(analysis, scoring), "embedding": embedding, "batch_id": batch_id, "id": image_id},
     )
 
-    refreshed = _pg_fetch(
-        pool,
-        "SELECT * FROM generated_images WHERE batch_id = %s AND id = %s",
-        (batch_id, image_id),
-    )
+    refreshed = _pg_fetch(pool, f"{_IMAGE_SELECT} WHERE g.batch_id = %s AND g.id = %s", (batch_id, image_id))
     return _row_to_gen_image(refreshed[0])
 
 
@@ -555,6 +578,9 @@ def _row_to_gen_image(row: dict) -> GeneratedImageOut:
         improved_prompt=row.get("improved_prompt"),
         criteria_evaluation=row.get("criteria_evaluation"),
         image_model=row.get("image_model"),
+        batch_mode=row.get("batch_mode"),
+        brand_kit_id=row.get("brand_kit_id"),
+        brand_kit_name=row.get("brand_kit_name"),
     )
 
 

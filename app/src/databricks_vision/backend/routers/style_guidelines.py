@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
 
@@ -93,6 +94,51 @@ def get_brand_kit(pool: ConnectionPool, guideline_id: int) -> StyleGuidelineOut:
     if not rows:
         raise HTTPException(404, "Style guideline not found")
     return _row_to_out(rows[0])
+
+
+# Checked on every Compose creative, with or without a brand kit (criteria_adherence judge).
+COMPOSE_CHECKS = (
+    "All quoted copy is rendered exactly as written (same words, spelling and capitalisation) "
+    "with no extra text; the logo appears unaltered and legible; products match their references."
+)
+
+
+@dataclass(frozen=True)
+class ScoringCriteria:
+    """What the judges check beyond the metric grid, sent to them as `criteria`.
+
+    `brand_rules` says whether a brand kit's rules are part of `criteria`: only then does the
+    brand-conflict judge run (Compose's own checks alone have no brand to conflict with).
+    """
+
+    criteria: str | None = None
+    brand_rules: bool = False
+
+
+def scoring_criteria(kit_rules: str | None, mode: str) -> ScoringCriteria:
+    """The criteria for an image made in `mode` with a kit whose rules are `kit_rules`. Used at
+    generation and at re-analysis, so both always judge the same thing."""
+    rules = (kit_rules or "").strip()
+    parts = [rules] if rules else []
+    if mode == "compose":
+        parts.append(COMPOSE_CHECKS)
+    return ScoringCriteria(criteria="\n\n".join(parts) or None, brand_rules=bool(rules))
+
+
+def batch_scoring_criteria(pool: ConnectionPool, batch_id: str) -> ScoringCriteria:
+    """The criteria for re-analyzing an image, from the kit and mode recorded on its batch_runs
+    row. The kit's current rules apply, so edits made since generation count. No kit, a deleted
+    kit or empty rules leave only Compose's checks (for Compose rows) or nothing."""
+    rows = _pg_fetch(
+        pool,
+        """SELECT b.batch_mode, s.body FROM batch_runs b
+           LEFT JOIN style_guidelines s ON s.id = b.style_guideline_id
+           WHERE b.batch_id = %s""",
+        (batch_id,),
+    )
+    if not rows:
+        return ScoringCriteria()
+    return scoring_criteria(rows[0].get("body"), rows[0].get("batch_mode") or "")
 
 
 @router.get(
