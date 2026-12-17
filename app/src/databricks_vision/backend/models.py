@@ -59,6 +59,10 @@ class BatchRunOut(BaseModel):
     successful_images: int | None = None
     output_volume_path: str | None = None
     folder: str = "default"
+    # The signed-in user who made the run; None for legacy runs (made before ownership existed).
+    owner_email: str | None = None
+    # How many of the run's images are published to Shared (set by the batch list).
+    shared_images: int = 0
 
 
 class GeneratedImageOut(BaseModel):
@@ -91,6 +95,12 @@ class GeneratedImageOut(BaseModel):
     batch_mode: str | None = None
     brand_kit_id: int | None = None
     brand_kit_name: str | None = None
+    # Per-user galleries: the owner (None = legacy, owner unknown) and the Shared folder the image
+    # is published to (None = private to its owner).
+    owner_email: str | None = None
+    shared_folder: str | None = None
+    published_at: datetime | None = None
+    published_by: str | None = None
 
 
 class ImageVersionOut(BaseModel):
@@ -127,6 +137,8 @@ class SearchResultItem(BaseModel):
     description: str | None = None
     tags: list[str] = []
     thumbnail_path: str | None = None
+    owner_email: str | None = None
+    shared_folder: str | None = None
     score: float
 
 
@@ -146,10 +158,27 @@ class FolderOut(BaseModel):
     name: str
     image_count: int = 0
     created_at: datetime | None = None
+    # True for a Shared folder (visible to everyone); False for one of the caller's own folders.
+    shared: bool = False
+    created_by: str | None = None
 
 
 class FolderCreate(BaseModel):
     name: str
+    shared: bool = False
+
+
+class PublishRequest(BaseModel):
+    folder: str  # Shared folder to publish to; created if it doesn't exist
+
+
+class AssignOwnerRequest(BaseModel):
+    email: str
+
+
+class MeOut(BaseModel):
+    email: str
+    is_admin: bool
 
 
 # --- Style guidelines / brand kits (named analyzer criteria + brand assets) ---

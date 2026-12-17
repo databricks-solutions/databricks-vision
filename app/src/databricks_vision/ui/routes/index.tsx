@@ -4,7 +4,11 @@ import Navbar from "@/components/apx/navbar";
 import { BatchDetailContent } from "@/components/batch-detail";
 import { ImageDialog, type ImageDialogImage } from "@/components/image-dialog";
 import type { SearchMode } from "@/components/apx/navbar";
-import { useListGalleryImages, useListFolders, useCreateFolder, useDeleteFolder, useListBatches, listFoldersKey } from "@/lib/api";
+import {
+  useListGalleryImages, useListFolders, useCreateFolder, useDeleteFolder, useListBatches, listFoldersKey,
+  useMe, apiErrorMessage, type BatchRunOut, type FolderOut, type GalleryScope,
+} from "@/lib/api";
+import { folderLabel, ownerLabel } from "@/lib/user";
 import { SINGLE_IMAGE_MODES } from "@/lib/image-models";
 import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -16,7 +20,7 @@ import {
   DialogFooter,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Images, FolderOpen, Plus, Layers, Trash2, Upload, X } from "lucide-react";
+import { Images, FolderOpen, Plus, Layers, Trash2, Upload, Users, UserRound, X, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/")({
@@ -35,9 +39,96 @@ type GalleryImage = {
   description: string | null;
   tags: string[];
   thumbnail_path: string | null;
+  owner_email?: string | null;
+  shared_folder?: string | null;
 };
 
+const SIDEBAR_ITEM = "w-full text-left flex items-center gap-2 px-3 py-2 rounded-md text-sm transition-colors";
+
+/** One folder in the sidebar, with hover actions for Import and Delete when they're allowed. */
+function FolderRow({ folder, active, onSelect, onImport, onDelete, importing }: {
+  folder: FolderOut;
+  active: boolean;
+  onSelect: () => void;
+  onImport?: () => void;
+  onDelete?: () => void;
+  importing?: boolean;
+}) {
+  return (
+    <div className="group/folder relative flex items-center">
+      <button onClick={onSelect} className={`${SIDEBAR_ITEM} ${active ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}>
+        <FolderOpen className="h-4 w-4 shrink-0" />
+        <span className="truncate">{folderLabel(folder.name)}</span>
+        <span className={`ml-auto text-xs opacity-60 ${onImport || onDelete ? "group-hover/folder:hidden" : ""}`}>{folder.image_count}</span>
+      </button>
+      {onImport && (
+        <button
+          className={`absolute ${onDelete ? "right-9" : "right-2"} hidden group-hover/folder:flex items-center justify-center h-6 w-6 rounded hover:bg-primary/20 text-muted-foreground hover:text-primary transition-colors`}
+          title="Import images into this folder"
+          onClick={(e) => { e.stopPropagation(); onImport(); }}
+          disabled={importing}
+        >
+          <Upload className="h-3.5 w-3.5" />
+        </button>
+      )}
+      {onDelete && (
+        <button
+          className="absolute right-2 hidden group-hover/folder:flex items-center justify-center h-6 w-6 rounded hover:bg-destructive/20 text-muted-foreground hover:text-destructive transition-colors"
+          title={folder.shared ? "Delete Shared folder" : "Delete folder"}
+          onClick={(e) => { e.stopPropagation(); onDelete(); }}
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** A collapsible "Batch runs" group inside My gallery or Shared. Opens itself when it holds the
+ * selected run. */
+function BatchRunsGroup({ batches, selectedBatch, onSelect }: {
+  batches: BatchRunOut[];
+  selectedBatch: string | null;
+  onSelect: (batchId: string) => void;
+}) {
+  const holdsSelected = batches.some((b) => b.batch_id === selectedBatch);
+  const [open, setOpen] = useState(holdsSelected);
+  if (batches.length === 0) return null;
+  const expanded = open || holdsSelected;
+  return (
+    <div>
+      <button onClick={() => setOpen(!expanded)} className={`${SIDEBAR_ITEM} hover:bg-muted text-muted-foreground`}>
+        <ChevronRight className={`h-4 w-4 shrink-0 transition-transform ${expanded ? "rotate-90" : ""}`} />
+        <span className="truncate">Batch runs</span>
+        <span className="ml-auto text-xs opacity-60">{batches.length}</span>
+      </button>
+      {expanded && (
+        <div className="ml-3 space-y-1">
+          {batches.map((batch) => (
+            <button
+              key={batch.batch_id}
+              onClick={() => onSelect(batch.batch_id)}
+              className={`${SIDEBAR_ITEM} ${selectedBatch === batch.batch_id ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}
+              title={batch.batch_name || batch.batch_id}
+            >
+              <Layers className="h-4 w-4 shrink-0" />
+              <span className="truncate">{batch.batch_name || batch.batch_id}</span>
+              <span className="ml-auto text-xs opacity-60">{batch.successful_images ?? 0}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function GalleryPage() {
+  // "mine" = my own images, "shared" = everything published to Shared. null until the folder
+  // counts load: we land on My gallery when it has images, else on Shared so nobody opens a
+  // blank app.
+  const [scope, setScope] = useState<GalleryScope | null>(() =>
+    Date.now() < Number(sessionStorage.getItem("gallery-poll-until") || 0) ? "mine" : null,
+  );
   const [selectedFolder, setSelectedFolder] = useState<string | undefined>(undefined);
   const [selectedBatch, setSelectedBatch] = useState<string | null>(null);
   const [page, setPage] = useState(1);
@@ -91,24 +182,45 @@ function GalleryPage() {
     }
   }, []);
 
+  const { data: meData } = useMe();
+  const me = meData?.data;
   const { data: foldersData } = useListFolders();
   const folders = foldersData?.data ?? [];
+  const personalFolders = folders.filter((f) => !f.shared);
+  const sharedFolders = folders.filter((f) => f.shared);
+  const myImageCount = personalFolders.reduce((n, f) => n + (f.image_count ?? 0), 0);
+  const sharedImageCount = sharedFolders.reduce((n, f) => n + (f.image_count ?? 0), 0);
 
-  const { data: batchesData } = useListBatches();
-  const completedBatches = (batchesData?.data ?? []).filter((b: any) => b.status === "completed" && !SINGLE_IMAGE_MODES.has(b.batch_mode));
+  useEffect(() => {
+    if (scope !== null || !foldersData) return;
+    const mine = foldersData.data.filter((f) => !f.shared).reduce((n, f) => n + (f.image_count ?? 0), 0);
+    setScope(mine > 0 ? "mine" : "shared");
+  }, [scope, foldersData]);
+
+  // Batch runs sit inside each section: mine under My gallery; legacy runs and runs with
+  // published images under Shared.
+  const isBatchRun = (b: BatchRunOut) => b.status === "completed" && !SINGLE_IMAGE_MODES.has(b.batch_mode ?? "");
+  const { data: myBatchesData } = useListBatches({ params: { scope: "mine" } });
+  const { data: sharedBatchesData } = useListBatches({ params: { scope: "shared" } });
+  const myBatches = (myBatchesData?.data ?? []).filter(isBatchRun);
+  const sharedBatches = (sharedBatchesData?.data ?? []).filter(isBatchRun);
 
   // Only show single/edit images in gallery (not batch images).
   // refetchOnMount/Focus so navigating here (or returning to the tab) after
   // a generate always pulls the latest rows. refetchInterval polls for ~90s
   // after a generate so eval fields appear without a manual refresh.
+  // My gallery shows single images (batch images live under Batch Runs); Shared shows whatever
+  // was published, batch images included.
   const { data: galleryData, isLoading } = useListGalleryImages({
     params: {
+      scope: scope ?? "mine",
       folder: selectedFolder,
-      mode: "single",
+      mode: scope === "shared" ? undefined : "single",
       page,
       limit: PAGE_SIZE,
     },
     query: {
+      enabled: scope !== null,
       refetchOnMount: "always",
       refetchOnWindowFocus: true,
       refetchInterval: pollEnabled ? 4000 : false,
@@ -149,6 +261,11 @@ function GalleryPage() {
       batch_mode: fresh.batch_mode,
       brand_kit_id: fresh.brand_kit_id,
       brand_kit_name: fresh.brand_kit_name,
+      folder: fresh.folder,
+      image_model: fresh.image_model,
+      owner_email: fresh.owner_email,
+      shared_folder: fresh.shared_folder,
+      published_by: fresh.published_by,
     };
   })();
   const setDialogImage = (img: ImageDialogImage | null) =>
@@ -165,27 +282,32 @@ function GalleryPage() {
   const queryClient = useQueryClient();
   const createFolderMutation = useCreateFolder();
   const deleteFolderMutation = useDeleteFolder();
-  const [folderToDelete, setFolderToDelete] = useState<{ name: string; image_count: number } | null>(null);
+  const [folderToDelete, setFolderToDelete] = useState<{ name: string; image_count: number; shared: boolean } | null>(null);
 
   const confirmDeleteFolder = () => {
     if (!folderToDelete) return;
     const target = folderToDelete;
     deleteFolderMutation.mutate(
-      { params: { name: target.name } },
+      { params: { name: target.name, shared: target.shared } },
       {
         onSuccess: () => {
           queryClient.invalidateQueries({ queryKey: listFoldersKey() });
           queryClient.invalidateQueries({ queryKey: ["/api/gallery"] });
           if (selectedFolder === target.name) setSelectedFolder(undefined);
-          toast.success(`Folder "${target.name}" deleted`);
+          toast.success(`Folder "${folderLabel(target.name)}" deleted`);
           setFolderToDelete(null);
         },
-        onError: (err) => toast.error(`Failed: ${err.message}`),
+        onError: (err) => toast.error(apiErrorMessage(err, `Failed: ${err.message}`)),
       }
     );
   };
 
-  function handleFolderSelect(folder: string | undefined) {
+  // A Shared folder can be deleted by an admin, or by whoever created it while it's empty.
+  const canDeleteShared = (f: FolderOut) =>
+    !!me && (me.is_admin || (f.created_by === me.email && (f.image_count ?? 0) === 0));
+
+  function handleFolderSelect(nextScope: GalleryScope, folder: string | undefined) {
+    setScope(nextScope);
     setSelectedFolder(folder);
     setSelectedBatch(null);
     setSearchResults(null);
@@ -325,6 +447,7 @@ function GalleryPage() {
       queryClient.invalidateQueries({ queryKey: listFoldersKey() });
       queryClient.invalidateQueries({ queryKey: ["/api/gallery"] });
       // Switch to the target folder so the user sees the new rows.
+      setScope("mine");
       setSelectedFolder(targetFolder);
       setSelectedBatch(null);
     } catch (err) {
@@ -342,9 +465,7 @@ function GalleryPage() {
     ? (searchKind === "text"
         ? `Search: "${searchQuery}"`
         : `Similar to: ${searchQuery}`)
-    : selectedFolder
-    ? selectedFolder
-    : "Gallery";
+    : `${scope === "shared" ? "Shared" : "My gallery"}${selectedFolder ? ` › ${folderLabel(selectedFolder)}` : ""}`;
 
   return (
     <div className="min-h-screen bg-background flex flex-col">
@@ -360,46 +481,28 @@ function GalleryPage() {
       <div className="flex flex-1">
         {/* Sidebar */}
         <aside className="w-56 shrink-0 border-r p-4 hidden md:block">
-          <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">Folders</h2>
+          <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">My gallery</h2>
           <div className="space-y-1">
             <button
-              onClick={() => handleFolderSelect(undefined)}
-              className={`w-full text-left flex items-center gap-2 px-3 py-2 rounded-md text-sm transition-colors ${!selectedFolder && !selectedBatch && !searchResults ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}
+              onClick={() => handleFolderSelect("mine", undefined)}
+              className={`${SIDEBAR_ITEM} ${scope === "mine" && !selectedFolder && !selectedBatch && !searchResults ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}
             >
-              <Images className="h-4 w-4 shrink-0" />
-              <span className="truncate">All Images</span>
+              <UserRound className="h-4 w-4 shrink-0" />
+              <span className="truncate">All my images</span>
+              <span className="ml-auto text-xs opacity-60">{myImageCount}</span>
             </button>
-            {folders.map((folder) => (
-              <div key={folder.name} className="group/folder relative flex items-center">
-                <button
-                  onClick={() => handleFolderSelect(folder.name)}
-                  className={`w-full text-left flex items-center gap-2 px-3 py-2 rounded-md text-sm transition-colors ${selectedFolder === folder.name ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}
-                >
-                  <FolderOpen className="h-4 w-4 shrink-0" />
-                  <span className="truncate">{folder.name}</span>
-                  <span className="ml-auto text-xs opacity-60 group-hover/folder:hidden">{folder.image_count}</span>
-                </button>
-                <button
-                  className={`absolute ${folder.name !== "default" ? "right-9" : "right-2"} hidden group-hover/folder:flex items-center justify-center h-6 w-6 rounded hover:bg-primary/20 text-muted-foreground hover:text-primary transition-colors`}
-                  title="Import images into this folder"
-                  onClick={(e) => { e.stopPropagation(); triggerImport(folder.name); }}
-                  disabled={importing}
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                </button>
-                {folder.name !== "default" && (
-                  <button
-                    className="absolute right-2 hidden group-hover/folder:flex items-center justify-center h-6 w-6 rounded hover:bg-destructive/20 text-muted-foreground hover:text-destructive transition-colors"
-                    title="Delete folder"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setFolderToDelete({ name: folder.name, image_count: folder.image_count ?? 0 });
-                    }}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
+            {personalFolders.map((folder) => (
+              <FolderRow
+                key={folder.id}
+                folder={folder}
+                active={scope === "mine" && selectedFolder === folder.name && !selectedBatch && !searchResults}
+                onSelect={() => handleFolderSelect("mine", folder.name)}
+                onImport={() => triggerImport(folder.name)}
+                importing={importing}
+                onDelete={folder.name !== "default"
+                  ? () => setFolderToDelete({ name: folder.name, image_count: folder.image_count ?? 0, shared: false })
+                  : undefined}
+              />
             ))}
             {showNewFolder ? (
               <form
@@ -436,33 +539,42 @@ function GalleryPage() {
             ) : (
               <button
                 onClick={() => setShowNewFolder(true)}
-                className="w-full text-left flex items-center gap-2 px-3 py-2 rounded-md text-sm text-muted-foreground hover:bg-muted transition-colors mt-1"
+                className={`${SIDEBAR_ITEM} text-muted-foreground hover:bg-muted mt-1`}
               >
                 <Plus className="h-4 w-4 shrink-0" />
                 <span>New Folder</span>
               </button>
             )}
+            <BatchRunsGroup batches={myBatches} selectedBatch={selectedBatch} onSelect={handleBatchSelect} />
           </div>
 
-          {/* Batch runs */}
-          {completedBatches.length > 0 && (
-            <>
-              <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3 mt-6">Batch Runs</h2>
-              <div className="space-y-1">
-                {completedBatches.map((batch: any) => (
-                  <button
-                    key={batch.batch_id}
-                    onClick={() => handleBatchSelect(batch.batch_id)}
-                    className={`w-full text-left flex items-center gap-2 px-3 py-2 rounded-md text-sm transition-colors ${selectedBatch === batch.batch_id ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}
-                  >
-                    <Layers className="h-4 w-4 shrink-0" />
-                    <span className="truncate">{batch.batch_name || batch.batch_id}</span>
-                    <span className="ml-auto text-xs opacity-60">{batch.successful_images ?? 0}</span>
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
+          <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3 mt-6">Shared</h2>
+          <div className="space-y-1">
+            <button
+              onClick={() => handleFolderSelect("shared", undefined)}
+              className={`${SIDEBAR_ITEM} ${scope === "shared" && !selectedFolder && !selectedBatch && !searchResults ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}
+            >
+              <Images className="h-4 w-4 shrink-0" />
+              <span className="truncate">All shared</span>
+              <span className="ml-auto text-xs opacity-60">{sharedImageCount}</span>
+            </button>
+            {sharedFolders.map((folder) => (
+              <FolderRow
+                key={folder.id}
+                folder={folder}
+                active={scope === "shared" && selectedFolder === folder.name && !selectedBatch && !searchResults}
+                onSelect={() => handleFolderSelect("shared", folder.name)}
+                onDelete={canDeleteShared(folder)
+                  ? () => setFolderToDelete({ name: folder.name, image_count: folder.image_count ?? 0, shared: true })
+                  : undefined}
+              />
+            ))}
+            <BatchRunsGroup batches={sharedBatches} selectedBatch={selectedBatch} onSelect={handleBatchSelect} />
+            <p className="px-3 pt-1 text-[11px] leading-snug text-muted-foreground">
+              Publish an image from its dialog to share it with everyone.
+            </p>
+          </div>
+
         </aside>
 
         {/* Main content */}
@@ -513,10 +625,21 @@ function GalleryPage() {
           ) : displayItems.length === 0 ? (
             <div className="text-center py-24 border rounded-lg">
               <Images className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
-              <h3 className="text-lg font-medium">{searchResults ? "No results found" : "No images yet"}</h3>
+              <h3 className="text-lg font-medium">
+                {searchResults ? "No results found" : scope === "shared" ? "Nothing in Shared yet" : "No images of yours yet"}
+              </h3>
               <p className="text-muted-foreground mt-1">
-                {searchResults ? "Try a different search term" : "Generate images using the Generate tab"}
+                {searchResults
+                  ? "Try a different search term"
+                  : scope === "shared"
+                  ? "Publish an image from its dialog to share it with your team"
+                  : "Generate images using the Generate tab, or browse what your team has shared"}
               </p>
+              {!searchResults && scope === "mine" && sharedImageCount > 0 && (
+                <Button variant="outline" size="sm" className="mt-4" onClick={() => handleFolderSelect("shared", undefined)}>
+                  <Users className="h-4 w-4 mr-1" />Browse Shared ({sharedImageCount})
+                </Button>
+              )}
             </div>
           ) : (
             <>
@@ -555,6 +678,21 @@ function GalleryPage() {
                       }}
                     />
                     <div className="absolute inset-0 bg-black/0 group-hover:bg-black/40 transition-colors" />
+                    {scope === "shared" || searchResults ? (
+                      <div
+                        className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-black/60 text-white text-[10px] backdrop-blur-sm max-w-[70%] truncate"
+                        title={img.owner_email ?? "Made before owners were recorded"}
+                      >
+                        {ownerLabel(img.owner_email, me?.email)}
+                      </div>
+                    ) : img.shared_folder ? (
+                      <div
+                        className="absolute top-1.5 left-1.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/60 text-white text-[10px] backdrop-blur-sm"
+                        title={`In Shared › ${folderLabel(img.shared_folder)}`}
+                      >
+                        <Users className="h-3 w-3" /> Shared
+                      </div>
+                    ) : null}
                     {searchResults && typeof img.score === "number" && (
                       <div
                         className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-black/60 text-white text-[10px] font-mono tabular-nums backdrop-blur-sm"
@@ -608,9 +746,13 @@ function GalleryPage() {
 
       <Dialog open={folderToDelete !== null} onOpenChange={(o) => !o && !deleteFolderMutation.isPending && setFolderToDelete(null)}>
         <DialogContent>
-          <DialogTitle>Delete folder "{folderToDelete?.name}"?</DialogTitle>
+          <DialogTitle>Delete {folderToDelete?.shared ? "Shared folder" : "folder"} "{folderToDelete ? folderLabel(folderToDelete.name) : ""}"?</DialogTitle>
           <DialogDescription>
-            {folderToDelete?.image_count
+            {folderToDelete?.shared
+              ? (folderToDelete.image_count
+                ? `Its ${folderToDelete.image_count} image${folderToDelete.image_count === 1 ? "" : "s"} leave Shared: images with an owner stay in their owner's gallery; legacy images (no owner) are permanently deleted, files included. Cannot be undone.`
+                : "This will delete the empty Shared folder.")
+              : folderToDelete?.image_count
               ? `This will permanently delete the folder and all ${folderToDelete.image_count} image${folderToDelete.image_count === 1 ? "" : "s"} in it (database rows + Volume files). Cannot be undone.`
               : "This will permanently delete the folder. Cannot be undone."}
           </DialogDescription>

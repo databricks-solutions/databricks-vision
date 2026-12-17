@@ -5,7 +5,7 @@ from fastapi import Request
 from pydantic import BaseModel
 
 from .core import Dependencies, create_router
-from .models import AppConfigOut, HealthOut, VersionOut
+from .models import AppConfigOut, HealthOut, MeOut, VersionOut
 from .routers import (
     batch_images_router,
     batches_router,
@@ -56,6 +56,13 @@ def health(request: Request):
         db=db_ok,
         eval_enabled=eval_enabled,
     )
+
+
+@router.get("/me", response_model=MeOut, operation_id="getMe")
+def get_me(user: Dependencies.User):
+    """The signed-in user (from the Apps proxy's X-Forwarded-Email) and whether they're an admin.
+    Unlike /current-user, which reports the identity the app's SDK client runs as."""
+    return MeOut(email=user.email, is_admin=user.is_admin)
 
 
 @router.get("/current-user", response_model=UserOut, operation_id="currentUser")

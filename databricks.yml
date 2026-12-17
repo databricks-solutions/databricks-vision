@@ -53,6 +53,9 @@ variables:
     description: "Lakebase Autoscaling database resource path (projects/.../databases/...)."
   lakebase_db_host:
     description: "Postgres endpoint hostname for direct psycopg connects in post-deploy."
+  admin_emails:
+    description: "Comma-separated emails of app admins, who moderate the Shared gallery and assign owners to legacy images. Set it per deployment (BUNDLE_VAR_admin_emails in deploy/<target>.env); keep real addresses out of git."
+    default: ""
 
 sync:
   include:
@@ -154,6 +157,10 @@ resources:
           default: ""
         - name: created_by
           default: ""
+        # Where the job writes this run's images: vision_images/users/<owner>/batches/<batch_id>,
+        # set per run by routers/batches.py. Empty = the legacy generated_images/<batch_id>.
+        - name: output_volume_path
+          default: ""
         # Image-tool params sent per run by routers/batches.py. Defaults mirror the
         # 02_BATCH_GENERATE widgets.
         - name: size
@@ -196,6 +203,7 @@ resources:
               prompt_template: "{{job.parameters.prompt_template}}"
               variations_json: "{{job.parameters.variations_json}}"
               batch_name: "{{job.parameters.batch_name}}"
+              output_volume_path: "{{job.parameters.output_volume_path}}"
               size: "{{job.parameters.size}}"
               quality: "{{job.parameters.quality}}"
               image_model: "{{job.parameters.image_model}}"
