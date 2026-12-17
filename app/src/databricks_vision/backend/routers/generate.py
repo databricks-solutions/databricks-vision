@@ -25,7 +25,9 @@ from psycopg_pool import ConnectionPool
 from sse_starlette.sse import EventSourceResponse
 
 from ..core import Dependencies
+from ..core._access import CurrentUser, guard_volume_path, require_visible_image
 from ..core._background import spawn_bg
+from ..core._folders import ensure_folder, normalize_folder_name
 from ..core._eval import metrics_json
 from ..core._image_gen_dep import _get_user_token, get_image_gen, get_sp_token
 from ..core._image_validation import (
@@ -106,6 +108,8 @@ async def _save_and_analyze(
     scoring: ScoringCriteria = ScoringCriteria(),
     brand_kit_id: int | None = None,
     title: str | None = None,
+    *,
+    owner: str,
 ) -> None:
     """Background task: write the gallery row immediately, then run the analyzer
     asynchronously and UPDATE the row with eval fields when done.
@@ -119,7 +123,9 @@ async def _save_and_analyze(
     the batch_runs row so "regenerate" replays the same settings. `brand_kit_id` is recorded as
     batch_runs.style_guideline_id so re-analysis scores against the same kit; `scoring` is what
     the judges check now (see style_guidelines.scoring_criteria). `title` names the gallery
-    row and file when the prompt is a long generated one (Compose / Adapt).
+    row and file when the prompt is a long generated one (Compose / Adapt). `owner` is the
+    signed-in user: the row is theirs (private until published) and the files go under their
+    directory, vision_images/users/<owner>/<batch_id>/.
     """
     import logging
     log = logging.getLogger(__name__)
@@ -128,20 +134,21 @@ async def _save_and_analyze(
         cfg = request.app.state.config
         pool: ConnectionPool = request.app.state.db_pool
 
-        # Ensure folder exists in DB
+        # Ensure the owner's personal folder exists in DB
         if pool:
-            _pg_execute(pool, "INSERT INTO folders (name) VALUES (%s) ON CONFLICT DO NOTHING", (folder,))
+            ensure_folder(pool, folder, owner=owner, created_by=owner)
 
         # Cheap filename slug — skip the LLM round-trip so the image lands fast.
         filename_stem = _slug_from_prompt(title or prompt)
         filename = f"{filename_stem}{ext}"
         batch_id = str(uuid.uuid4())[:8]
 
-        # Upload image + thumbnail to UC Volume
-        volume_path = f"{cfg.vision_volume}/{folder}/{batch_id}/{filename}"
+        # Upload image + thumbnail to the owner's directory on the UC Volume
+        batch_dir = f"{cfg.user_root(owner)}/{batch_id}"
+        volume_path = f"{batch_dir}/{filename}"
         ws.files.upload(volume_path, BytesIO(image_bytes), overwrite=True)
         thumbnail_bytes = ImageGen.make_thumbnail_bytes(image_bytes)
-        thumbnail_path = f"{cfg.vision_volume}/{folder}/{batch_id}/thumb.webp"
+        thumbnail_path = f"{batch_dir}/thumb.webp"
         ws.files.upload(thumbnail_path, BytesIO(thumbnail_bytes), overwrite=True)
 
         # Phase 1 — INSERT row immediately so the image appears in the gallery.
@@ -151,11 +158,12 @@ async def _save_and_analyze(
                 """INSERT INTO batch_runs
                    (batch_id, batch_name, batch_mode, status, created_at,
                     total_images, successful_images, output_volume_path, folder,
-                    image_model, size, quality, output_format, background, style_guideline_id)
-                   VALUES (%s, %s, %s, 'completed', NOW(), 1, 1, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                (batch_id, (title or prompt)[:100], mode, f"{cfg.vision_volume}/{folder}/{batch_id}", folder,
+                    image_model, size, quality, output_format, background, style_guideline_id,
+                    owner_email, created_by)
+                   VALUES (%s, %s, %s, 'completed', NOW(), 1, 1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (batch_id, (title or prompt)[:100], mode, batch_dir, folder,
                  tool_meta["image_model"], tool_meta["size"], tool_meta["quality"],
-                 tool_meta["output_format"], tool_meta["background"], brand_kit_id),
+                 tool_meta["output_format"], tool_meta["background"], brand_kit_id, owner, owner),
             )
             _pg_execute(
                 pool,
@@ -270,6 +278,7 @@ async def _relay_events(
     meta_for: Callable[[int], dict[str, str]],
     scoring: ScoringCriteria,
     brand_kit_id: int | None,
+    user: CurrentUser,
     title_for: Callable[[int], str | None] = lambda _: None,
 ) -> AsyncIterator[dict]:
     """Relay ImageGen events as SSE (partial / done / error, then complete) and persist each
@@ -278,6 +287,7 @@ async def _relay_events(
     prompt, tool settings and gallery title recorded for the image at a given event index."""
     user_ws = _get_user_ws_from_request(request)
     analyzer = _create_obo_analyzer(request)
+    folder = normalize_folder_name(folder)  # always one of the caller's personal folders
     completed = 0
     async for event in events:
         if event.type == "partial":
@@ -288,6 +298,7 @@ async def _relay_events(
                 request, user_ws, analyzer, base64.b64decode(event.bytes_b64), ext,
                 prompt_for(event.index), folder, mode, meta_for(event.index),
                 scoring=scoring, brand_kit_id=brand_kit_id, title=title_for(event.index),
+                owner=user.email,
             ))
             completed += 1
         elif event.type == "error":
@@ -332,6 +343,7 @@ async def _read_uploads(uploads: list[UploadFile]) -> list[bytes]:
 @router.post("/generate", operation_id="generateImages")
 async def generate_images(
     request: Request,
+    user: Dependencies.User,
     prompt: str = Form(...),
     n: int = Form(1),
     folder: str = Form("default"),
@@ -365,7 +377,7 @@ async def generate_images(
     return EventSourceResponse(_relay_events(
         request, events, ext=_OUTPUT_FORMAT_TO_EXT.get(output_format, ".png"), folder=folder,
         mode="single", prompt_for=lambda _: prompt, meta_for=lambda _: tool_meta,
-        scoring=scoring_criteria(kit.body if kit else None, "single"), brand_kit_id=kit_id,
+        scoring=scoring_criteria(kit.body if kit else None, "single"), brand_kit_id=kit_id, user=user,
     ))
 
 
@@ -401,6 +413,7 @@ async def rewrite_prompt(
 @router.post("/edit", operation_id="editImages")
 async def edit_images(
     request: Request,
+    user: Dependencies.User,
     prompt: str = Form(...),
     n: int = Form(1),
     folder: str = Form("default"),
@@ -449,7 +462,7 @@ async def edit_images(
     return EventSourceResponse(_relay_events(
         request, events, ext=_OUTPUT_FORMAT_TO_EXT.get(output_format, ".png"), folder=folder,
         mode="edit", prompt_for=lambda _: prompt, meta_for=lambda _: tool_meta,
-        scoring=scoring_criteria(kit.body if kit else None, "edit"), brand_kit_id=kit_id,
+        scoring=scoring_criteria(kit.body if kit else None, "edit"), brand_kit_id=kit_id, user=user,
     ))
 
 
@@ -535,6 +548,7 @@ def _brand_kit_for(request: Request, raw: str) -> tuple[int | None, StyleGuideli
 @router.post("/compose", operation_id="composeImages")
 async def compose_images(
     request: Request,
+    user: Dependencies.User,
     format: str = Form("square"),
     headline: str = Form(""),
     subheadline: str = Form(""),
@@ -569,6 +583,11 @@ async def compose_images(
 
     kit_id, kit = _brand_kit_for(request, brand_kit_id)
     ws = _get_user_ws_from_request(request)
+
+    # Volume-browser picks must not reach another user's private files.
+    for path in (background_path, style_ref_path, *product_paths):
+        if path:
+            guard_volume_path(request, user, path)
 
     slots: list[tuple[str, bytes]] = []
     if background is not None:
@@ -616,7 +635,7 @@ async def compose_images(
         request, events, ext=_OUTPUT_FORMAT_TO_EXT.get(output_format, ".png"), folder=folder,
         mode="compose", prompt_for=lambda _: prompt, meta_for=lambda _: tool_meta,
         # The kit's rules plus Compose's own checks (copy, logo, products).
-        scoring=scoring_criteria(kit.body if kit else None, "compose"), brand_kit_id=kit_id,
+        scoring=scoring_criteria(kit.body if kit else None, "compose"), brand_kit_id=kit_id, user=user,
         title_for=lambda _: title,
     ))
 
@@ -634,6 +653,7 @@ _ADAPT_PROMPT = (
 @router.post("/adapt", operation_id="adaptToFormats")
 async def adapt_to_formats(
     request: Request,
+    user: Dependencies.User,
     formats: list[str] = Form(...),
     source: UploadFile | None = Form(None),
     source_batch_id: str = Form(""),
@@ -664,6 +684,7 @@ async def adapt_to_formats(
         source_bytes = await source.read()
         source_name = (source.filename or "creative").rsplit(".", 1)[0]
     elif source_batch_id:
+        require_visible_image(request.app.state.db_pool, user, source_batch_id, source_image_id)
         rows = _pg_fetch(
             request.app.state.db_pool,
             "SELECT volume_path, image_name FROM generated_images WHERE batch_id = %s AND id = %s",
@@ -695,7 +716,7 @@ async def adapt_to_formats(
     return EventSourceResponse(_relay_events(
         request, _merge_streams(streams), ext=_OUTPUT_FORMAT_TO_EXT.get(output_format, ".png"),
         folder=folder, mode="adapt", prompt_for=lambda i: prompts[i], meta_for=lambda i: metas[i],
-        scoring=scoring_criteria(kit.body if kit else None, "adapt"), brand_kit_id=kit_id,
+        scoring=scoring_criteria(kit.body if kit else None, "adapt"), brand_kit_id=kit_id, user=user,
         title_for=lambda i: f"{source_name} · {presets[i]['label']}",
     ))
 
@@ -705,7 +726,9 @@ async def adapt_to_formats(
 _SVG_NOT_SCORED = "Vector (SVG) — not scored: the judges and SigLIP search work on raster images."
 
 
-def _save_svg(request: Request, svg: str, prompt: str, folder: str, image_model: str, quality: str) -> str:
+def _save_svg(
+    request: Request, svg: str, prompt: str, folder: str, image_model: str, quality: str, *, owner: str,
+) -> str:
     """Persist a vector result and return its batch_id. SVGs skip the raster pipeline
     (thumbnail, SigLIP embedding, judges): the SVG is its own thumbnail and the row is
     marked as not scored."""
@@ -714,19 +737,20 @@ def _save_svg(request: Request, svg: str, prompt: str, folder: str, image_model:
     ws = _get_user_ws_from_request(request)
     batch_id = str(uuid.uuid4())[:8]
     stem = _slug_from_prompt(prompt)
-    path = f"{cfg.vision_volume}/{folder}/{batch_id}/{stem}.svg"
+    folder = normalize_folder_name(folder)
+    batch_dir = f"{cfg.user_root(owner)}/{batch_id}"
+    path = f"{batch_dir}/{stem}.svg"
     ws.files.upload(path, BytesIO(svg.encode("utf-8")), overwrite=True)
     if pool:
-        _pg_execute(pool, "INSERT INTO folders (name) VALUES (%s) ON CONFLICT DO NOTHING", (folder,))
+        ensure_folder(pool, folder, owner=owner, created_by=owner)
         _pg_execute(
             pool,
             """INSERT INTO batch_runs
                (batch_id, batch_name, batch_mode, status, created_at,
                 total_images, successful_images, output_volume_path, folder,
-                image_model, size, quality, output_format, background)
-               VALUES (%s, %s, 'vector', 'completed', NOW(), 1, 1, %s, %s, %s, 'auto', %s, 'svg', 'auto')""",
-            (batch_id, prompt[:100], f"{cfg.vision_volume}/{folder}/{batch_id}", folder,
-             image_model, quality),
+                image_model, size, quality, output_format, background, owner_email, created_by)
+               VALUES (%s, %s, 'vector', 'completed', NOW(), 1, 1, %s, %s, %s, 'auto', %s, 'svg', 'auto', %s, %s)""",
+            (batch_id, prompt[:100], batch_dir, folder, image_model, quality, owner, owner),
         )
         _pg_execute(
             pool,
@@ -742,6 +766,7 @@ def _save_svg(request: Request, svg: str, prompt: str, folder: str, image_model:
 @router.post("/generate-svg", operation_id="generateSvg")
 async def generate_svg(
     request: Request,
+    user: Dependencies.User,
     prompt: str = Form(...),
     folder: str = Form("default"),
     quality: str = Form("auto"),
@@ -758,5 +783,5 @@ async def generate_svg(
         svg = await get_image_gen(request, image_model).generate_svg(prompt, quality=quality)
     except ValueError as exc:
         raise HTTPException(502, f"Vector generation failed: {exc}")
-    batch_id = _save_svg(request, svg, prompt, folder, image_model, quality)
+    batch_id = _save_svg(request, svg, prompt, folder, image_model, quality, owner=user.email)
     return {"batch_id": batch_id, "image_id": 1, "svg": svg}

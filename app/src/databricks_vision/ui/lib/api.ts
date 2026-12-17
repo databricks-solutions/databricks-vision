@@ -46,7 +46,9 @@ export interface BatchRunOut {
     image_model?: string | null;
     input_volume_path: string;
     job_run_id?: number | null;
+    owner_email?: string | null;
     output_format?: string | null;
+    shared_images?: number;
     output_volume_path?: string | null;
     prompt_template?: string | null;
     quality?: string | null;
@@ -127,12 +129,15 @@ export interface FormatPresetOut {
 }
 export interface FolderCreate {
     name: string;
+    shared?: boolean;
 }
 export interface FolderOut {
     created_at?: string | null;
+    created_by?: string | null;
     id: string;
     image_count?: number;
     name: string;
+    shared?: boolean;
 }
 export interface GeneratedImageOut {
     batch_id: string;
@@ -152,8 +157,12 @@ export interface GeneratedImageOut {
     input_image_path?: string | null;
     metrics?: Record<string, unknown> | null;
     missing_elements?: string[];
+    owner_email?: string | null;
     prompt?: string | null;
+    published_at?: string | null;
+    published_by?: string | null;
     safety_flags?: string[];
+    shared_folder?: string | null;
     status?: string | null;
     tags?: string[];
     thumbnail_path?: string | null;
@@ -212,8 +221,10 @@ export interface SearchResultItem {
     description?: string | null;
     image_id: number;
     image_name?: string | null;
+    owner_email?: string | null;
     prompt?: string | null;
     score: number;
+    shared_folder?: string | null;
     tags?: string[];
     thumbnail_path?: string | null;
     variation_label?: string | null;
@@ -526,10 +537,14 @@ export function useGetGeneratedImageSuspense<TData = {
         ...options?.query
     });
 }
-export const listBatches = async (options?: RequestInit): Promise<{
+export interface ListBatchesParams {
+    /** "mine" = My gallery › Batch runs; "shared" = legacy runs + runs with published images. */
+    scope?: "mine" | "shared" | "all";
+}
+export const listBatches = async (params?: ListBatchesParams, options?: RequestInit): Promise<{
     data: BatchRunOut[];
 }> =>{
-    const res = await fetch("/api/batches", {
+    const res = await fetch(params?.scope ? `/api/batches?scope=${params.scope}` : "/api/batches", {
         ...options,
         method: "GET"
     });
@@ -547,21 +562,20 @@ export const listBatches = async (options?: RequestInit): Promise<{
         data: await res.json()
     };
 };
-export const listBatchesKey = ()=>{
-    return [
-        "/api/batches"
-    ] as const;
+export const listBatchesKey = (params?: ListBatchesParams)=>{
+    return params ? ["/api/batches", params] as const : ["/api/batches"] as const;
 };
 export function useListBatches<TData = {
     data: BatchRunOut[];
 }>(options?: {
+    params?: ListBatchesParams;
     query?: Omit<UseQueryOptions<{
         data: BatchRunOut[];
     }, ApiError, TData>, "queryKey" | "queryFn">;
 }) {
     return useQuery({
-        queryKey: listBatchesKey(),
-        queryFn: ()=>listBatches(),
+        queryKey: listBatchesKey(options?.params),
+        queryFn: ()=>listBatches(options?.params),
         ...options?.query
     });
 }
@@ -1107,6 +1121,7 @@ export function useCreateFolder(options?: {
 }
 export interface DeleteFolderParams {
     name: string;
+    shared?: boolean;
     "X-Forwarded-Host"?: string | null;
     "X-Forwarded-Preferred-Username"?: string | null;
     "X-Forwarded-User"?: string | null;
@@ -1117,7 +1132,7 @@ export interface DeleteFolderParams {
 export const deleteFolder = async (params: DeleteFolderParams, options?: RequestInit): Promise<{
     data: unknown;
 }> =>{
-    const res = await fetch(`/api/folders/${params.name}`, {
+    const res = await fetch(`/api/folders/${encodeURIComponent(params.name)}${params.shared ? "?shared=true" : ""}`, {
         ...options,
         method: "DELETE",
         headers: {
@@ -1169,6 +1184,7 @@ export function useDeleteFolder(options?: {
     });
 }
 export interface ListGalleryImagesParams {
+    scope?: GalleryScope;
     folder?: string | null;
     batch_id?: string | null;
     mode?: string | null;
@@ -1179,6 +1195,7 @@ export const listGalleryImages = async (params?: ListGalleryImagesParams, option
     data: GeneratedImageOut[];
 }> =>{
     const searchParams = new URLSearchParams();
+    if (params?.scope != null) searchParams.set("scope", String(params?.scope));
     if (params?.folder != null) searchParams.set("folder", String(params?.folder));
     if (params?.batch_id != null) searchParams.set("batch_id", String(params?.batch_id));
     if (params?.mode != null) searchParams.set("mode", String(params?.mode));
@@ -2587,4 +2604,97 @@ export function useResetEvalCriterion(options?: {
         mutationFn: (params)=>resetEvalCriterion(params),
         ...options?.mutation
     });
+}
+
+// --- Per-user galleries (issue #15) ---------------------------------------------------------
+// Hand-written like the rest of this file (apx doesn't regenerate it).
+
+/** "mine" = the signed-in user's own images; "shared" = everything published to Shared. */
+export type GalleryScope = "mine" | "shared";
+
+export interface MeOut {
+    email: string;
+    is_admin: boolean;
+}
+
+async function _json<T>(res: Response): Promise<{ data: T }> {
+    if (!res.ok) {
+        const body = await res.text();
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(body);
+        } catch {
+            parsed = body;
+        }
+        throw new ApiError(res.status, res.statusText, parsed);
+    }
+    return { data: await res.json() };
+}
+
+/** The `detail` message FastAPI puts on an error, for toasts. */
+export function apiErrorMessage(err: unknown, fallback: string): string {
+    if (err instanceof ApiError) {
+        const detail = (err.body as { detail?: unknown } | null)?.detail;
+        if (typeof detail === "string") return detail;
+    }
+    return fallback;
+}
+
+export const getMe = async (options?: RequestInit) => _json<MeOut>(await fetch("/api/me", { ...options, method: "GET" }));
+export const getMeKey = () => ["/api/me"] as const;
+export function useMe(options?: { query?: Omit<UseQueryOptions<{ data: MeOut }, ApiError>, "queryKey" | "queryFn"> }) {
+    return useQuery({ queryKey: getMeKey(), queryFn: () => getMe(), staleTime: Infinity, ...options?.query });
+}
+
+export interface PublishImageParams {
+    batch_id: string;
+    image_id: number;
+    folder: string;
+}
+export const publishImage = async (params: PublishImageParams) =>
+    _json<GeneratedImageOut>(await fetch(`/api/gallery/${params.batch_id}/${params.image_id}/publish`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folder: params.folder }),
+    }));
+export function usePublishImage(options?: { mutation?: UseMutationOptions<{ data: GeneratedImageOut }, ApiError, PublishImageParams> }) {
+    return useMutation({ mutationFn: (vars) => publishImage(vars), ...options?.mutation });
+}
+
+export interface UnpublishImageParams {
+    batch_id: string;
+    image_id: number;
+}
+export const unpublishImage = async (params: UnpublishImageParams) =>
+    _json<GeneratedImageOut>(await fetch(`/api/gallery/${params.batch_id}/${params.image_id}/publish`, { method: "DELETE" }));
+export function useUnpublishImage(options?: { mutation?: UseMutationOptions<{ data: GeneratedImageOut }, ApiError, UnpublishImageParams> }) {
+    return useMutation({ mutationFn: (vars) => unpublishImage(vars), ...options?.mutation });
+}
+
+export interface AssignOwnerParams {
+    batch_id: string;
+    email: string;
+}
+export const assignOwner = async (params: AssignOwnerParams) =>
+    _json<{ batch_id: string; owner_email: string }>(await fetch(`/api/gallery/${params.batch_id}/owner`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: params.email }),
+    }));
+export function useAssignOwner(options?: { mutation?: UseMutationOptions<{ data: { batch_id: string; owner_email: string } }, ApiError, AssignOwnerParams> }) {
+    return useMutation({ mutationFn: (vars) => assignOwner(vars), ...options?.mutation });
+}
+
+export interface PublishBatchParams {
+    batch_id: string;
+    folder: string;
+}
+export const publishBatch = async (params: PublishBatchParams) =>
+    _json<{ batch_id: string; folder: string; published: number }>(await fetch(`/api/batches/${params.batch_id}/publish`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folder: params.folder }),
+    }));
+export function usePublishBatch(options?: { mutation?: UseMutationOptions<{ data: { batch_id: string; folder: string; published: number } }, ApiError, PublishBatchParams> }) {
+    return useMutation({ mutationFn: (vars) => publishBatch(vars), ...options?.mutation });
 }
