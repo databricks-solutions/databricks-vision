@@ -1,8 +1,9 @@
 import logging
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 
 from ..core import Dependencies
+from ..core._access import filter_browse_entries, guard_volume_path
 from ..models import CatalogOut, FileEntryOut, SchemaOut, VolumeOut
 
 logger = logging.getLogger(__name__)
@@ -82,25 +83,30 @@ def list_volumes(catalog_name: str, schema_name: str, ws: Dependencies.Client):
 
 
 @router.get("/browse", response_model=list[FileEntryOut], operation_id="browseVolumeFiles")
-def browse_volume_files(path: str, ws: Dependencies.UserClient):
+def browse_volume_files(path: str, request: Request, ws: Dependencies.UserClient, user: Dependencies.User):
     if not path.startswith("/Volumes/"):
         raise HTTPException(400, "Path must start with /Volumes/")
+    # Other users' personal directories can't be browsed (published images are reached through
+    # the gallery instead), and listing users/ shows only the caller's own directory.
+    guard_volume_path(request, user, path.rstrip("/") + "/")
     try:
-        return [
-            FileEntryOut(
-                name=entry.name or "",
-                path=entry.path or "",
-                is_directory=entry.is_directory or False,
-                file_size=entry.file_size,
-            )
-            for entry in ws.files.list_directory_contents(directory_path=path)
-        ]
+        entries = list(ws.files.list_directory_contents(directory_path=path))
     except Exception as e:
         logger.exception("Failed to browse volume path: %s", path)
         raise HTTPException(500, f"Failed to browse volume: {e}")
+    return [
+        FileEntryOut(
+            name=entry.name or "",
+            path=entry.path or "",
+            is_directory=entry.is_directory or False,
+            file_size=entry.file_size,
+        )
+        for entry in filter_browse_entries(request, user, path, entries)
+    ]
 
 
 @router.get("/file", operation_id="getVolumeImage")
-def get_volume_image(path: str, ws: Dependencies.UserClient):
+def get_volume_image(path: str, request: Request, ws: Dependencies.UserClient, user: Dependencies.User):
     """Serve a Volume image picked in the volume browser (Compose slot previews)."""
+    guard_volume_path(request, user, path)
     return Response(content=read_volume_image(ws, path), media_type=_image_media_type(path))

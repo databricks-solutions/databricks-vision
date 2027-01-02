@@ -12,6 +12,7 @@ import {
   getBatchDetailKey,
   listBatchesKey,
   listGalleryImagesKey,
+  useMe,
   type BatchDetailOut,
   type BatchRunOut,
   type GeneratedImageOut,
@@ -19,6 +20,8 @@ import {
 } from "@/lib/api";
 import { useQueryClient } from "@tanstack/react-query";
 import { ImageDialog, type ImageDialogImage } from "@/components/image-dialog";
+import { folderLabel, ownerLabel } from "@/lib/user";
+import { PublishBatchControl } from "@/components/sharing-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -30,7 +33,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Copy, ExternalLink, RefreshCw, Sparkles, Trash2 } from "lucide-react";
+import { Copy, ExternalLink, RefreshCw, Sparkles, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 import { selector } from "@/lib/selector";
 
@@ -153,6 +156,20 @@ function BatchDetail({ batchId, onDeleted }: { batchId: string; onDeleted?: () =
 
   const batch = statusData ?? detail?.batch;
   const images = detail?.images ?? [];
+  const { data: meData } = useMe();
+  const me = meData?.data;
+  // Deleting or re-analyzing a run is for its owner or an admin (legacy runs: admins only).
+  const canDelete = !!me && !!batch && (batch.owner_email === me.email || me.is_admin);
+  // Publishing a whole run: its owner (admins too, for legacy runs that have no owner).
+  const canPublishAll = !!me && !!batch && (batch.owner_email === me.email || (me.is_admin && !batch.owner_email));
+  const unpublished = images.filter((i) => i.status === "success" && !i.shared_folder).length;
+  // The dialog keeps a snapshot of the clicked image; overlay the latest sharing fields so a
+  // publish / unpublish shows up without reopening it.
+  const fresh = selectedImage ? images.find((i) => i.id === selectedImage.id) : undefined;
+  const dialogImage: ImageDialogImage | null = selectedImage && {
+    ...selectedImage,
+    ...(fresh && { owner_email: fresh.owner_email, shared_folder: fresh.shared_folder, published_by: fresh.published_by }),
+  };
 
   async function handleDelete() {
     setDeleting(true);
@@ -181,9 +198,16 @@ function BatchDetail({ batchId, onDeleted }: { batchId: string; onDeleted?: () =
           <Badge variant="outline" className="text-xs">{batch.batch_mode === "variations" ? "Variations" : "Multiple Images"}</Badge>
           {batch.status === "running" && <RefreshCw className="h-4 w-4 animate-spin text-muted-foreground" />}
         </div>
-        <Button variant="ghost" size="icon" className="text-destructive hover:text-destructive" onClick={() => setShowDeleteConfirm(true)}>
-          <Trash2 className="h-4 w-4" />
-        </Button>
+        <div className="flex items-center gap-2">
+          {canPublishAll && batch.status === "completed" && (
+            <PublishBatchControl batchId={batchId} unpublished={unpublished} />
+          )}
+          {canDelete && (
+            <Button variant="ghost" size="icon" className="text-destructive hover:text-destructive" onClick={() => setShowDeleteConfirm(true)}>
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          )}
+        </div>
       </div>
 
       <div className="mb-6 space-y-2">
@@ -196,7 +220,7 @@ function BatchDetail({ batchId, onDeleted }: { batchId: string; onDeleted?: () =
           {batch.reference_image_path && (
             <p><span className="font-medium">Reference:</span> <VolumePath path={batch.reference_image_path} workspaceUrl={workspaceUrl} orgId={orgId} isFile /></p>
           )}
-          <p><span className="font-medium">Created by:</span> {batch.created_by ?? "-"} on {batch.created_at ? new Date(batch.created_at).toLocaleString() : "-"}{batch.size ? <> · <span className="font-medium">Size:</span> {batch.size}</> : null}</p>
+          <p><span className="font-medium">Created by:</span> <span title={batch.owner_email ?? "Made before owners were recorded"}>{ownerLabel(batch.owner_email, me?.email)}</span> on {batch.created_at ? new Date(batch.created_at).toLocaleString() : "-"}{batch.size ? <> · <span className="font-medium">Size:</span> {batch.size}</> : null}</p>
           {batch.output_volume_path && (
             <p><span className="font-medium">Output:</span> <VolumePath path={batch.output_volume_path} workspaceUrl={workspaceUrl} orgId={orgId} /></p>
           )}
@@ -237,7 +261,7 @@ function BatchDetail({ batchId, onDeleted }: { batchId: string; onDeleted?: () =
       )}
 
       {/* Analyze button — shown when batch has images without descriptions */}
-      {images.length > 0 && images.some((img) => img.status === "success" && !img.description) && (
+      {canDelete && images.length > 0 && images.some((img) => img.status === "success" && !img.description) && (
         <div className="mb-4">
           <Button
             variant="outline"
@@ -292,6 +316,14 @@ function BatchDetail({ batchId, onDeleted }: { batchId: string; onDeleted?: () =
             <Card key={img.id} className="group overflow-hidden cursor-pointer hover:ring-2 hover:ring-primary transition-all" onClick={() => img.status === "success" ? setSelectedImage({ ...img, id: img.id!, batch_id: img.batch_id, image_name: img.image_name ?? null, prompt: img.prompt ?? null, status: img.status ?? null, volume_path: img.volume_path ?? null, variation_label: img.variation_label ?? null, metrics: img.metrics as ImageDialogImage["metrics"], tags: img.tags ?? [], description: img.description ?? null, thumbnail_path: img.thumbnail_path ?? null, reference_image_path: batch.reference_image_path, input_image_path: img.input_image_path }) : null}>
               <CardContent className="p-0">
                 <div className="relative">
+                  {img.shared_folder && (
+                    <div
+                      className="absolute top-1.5 left-1.5 z-10 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/60 text-white text-[10px] backdrop-blur-sm"
+                      title={`In Shared › ${folderLabel(img.shared_folder)}`}
+                    >
+                      <Users className="h-3 w-3" /> Shared
+                    </div>
+                  )}
                   {img.status === "success" && img.volume_path ? (
                     <img src={imageSrc(batchId, img)} alt={img.image_name ?? ""} className="w-full aspect-square object-cover" loading="lazy" />
                   ) : (
@@ -342,8 +374,8 @@ function BatchDetail({ batchId, onDeleted }: { batchId: string; onDeleted?: () =
 
       {/* Unified image dialog */}
       <ImageDialog
-        image={selectedImage}
-        open={!!selectedImage}
+        image={dialogImage}
+        open={!!dialogImage}
         onClose={() => setSelectedImage(null)}
         onDeleted={() => queryClient.invalidateQueries({ queryKey: getBatchDetailKey({ batch_id: batchId }) })}
         onFindSimilar={(img) => {

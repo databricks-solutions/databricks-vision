@@ -3,12 +3,12 @@ from __future__ import annotations
 import logging
 from importlib import resources
 from pathlib import Path
-from typing import ClassVar
+from typing import Annotated, ClassVar
 
 from dotenv import load_dotenv
 from image_gen import DEFAULT_IMAGE_MODEL, DEFAULT_LANGUAGE_MODEL
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from ..._metadata import app_name, app_slug
 
@@ -63,11 +63,29 @@ class AppConfig(BaseSettings):
     # keeping them under MLflow's ~10MB attachment cap and cutting judge fetch cost.
     eval_image_max_px: int = Field(default=1024)
 
+    # Emails of app admins (DATABRICKS_VISION_ADMIN_EMAILS, comma-separated). Admins moderate the
+    # Shared gallery and assign owners to legacy images; see core/_access.py.
+    admin_emails: Annotated[list[str], NoDecode] = Field(default_factory=list)
+
+    @field_validator("admin_emails", mode="before")
+    @classmethod
+    def _split_admin_emails(cls, value):
+        if isinstance(value, str):
+            value = value.split(",")
+        return sorted({v.strip().lower() for v in value or [] if v and v.strip()})
+
     @property
     def output_volume(self) -> str:
+        """Legacy batch-output volume. New batches write under user_root(); this volume stays
+        granted so older batch images still load."""
         return f"/Volumes/{self.catalog}/{self.schema_name}/generated_images"
 
     vision_volume: str = ""
+
+    def user_root(self, email: str) -> str:
+        """Root directory for one user's files: <vision_volume>/users/<email>. The email has been
+        validated by core/_access.normalize_identity, so it is safe as a path segment."""
+        return f"{self.vision_volume}/users/{email}"
 
     def model_post_init(self, __context):
         if not self.vision_volume:

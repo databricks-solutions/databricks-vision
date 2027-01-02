@@ -346,6 +346,40 @@ ALTER TABLE batch_runs ADD COLUMN IF NOT EXISTS output_format VARCHAR(20) DEFAUL
 ALTER TABLE batch_runs ADD COLUMN IF NOT EXISTS background VARCHAR(20) DEFAULT 'opaque';
 ALTER TABLE batch_runs ADD COLUMN IF NOT EXISTS style_guideline_id INTEGER;
 
+-- Per-user galleries (issue #15). batch_runs.owner_email is the signed-in user who made the run;
+-- NULL means a legacy row from before ownership was recorded. An image is private to its owner
+-- until it is published to a Shared folder (generated_images.shared_folder). A personal folder is
+-- (owner_email, folder); folders.owner_email NULL marks a shared folder.
+ALTER TABLE batch_runs ADD COLUMN IF NOT EXISTS owner_email VARCHAR(255);
+ALTER TABLE generated_images ADD COLUMN IF NOT EXISTS shared_folder VARCHAR(255);
+ALTER TABLE generated_images ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ;
+ALTER TABLE generated_images ADD COLUMN IF NOT EXISTS published_by VARCHAR(255);
+ALTER TABLE folders ADD COLUMN IF NOT EXISTS owner_email VARCHAR(255);
+ALTER TABLE folders ADD COLUMN IF NOT EXISTS created_by VARCHAR(255);
+-- Folder names are unique per owner (and among shared folders), no longer globally.
+ALTER TABLE folders DROP CONSTRAINT IF EXISTS folders_name_key;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_folders_owner_name ON folders (COALESCE(owner_email, ''), name);
+
+-- One-shot data migrations, keyed so each runs exactly once per database.
+CREATE TABLE IF NOT EXISTS app_migrations (
+    key         VARCHAR(100) PRIMARY KEY,
+    applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- legacy_shared_v1: every gallery image that existed before per-user galleries stays visible to
+-- everyone, published to the shared folder of the same name (legacy folders are already shared,
+-- as their owner_email is NULL). Runs once, so a later unpublish isn't undone on the next boot.
+WITH m AS (
+    INSERT INTO app_migrations (key) VALUES ('legacy_shared_v1')
+    ON CONFLICT DO NOTHING RETURNING 1
+)
+UPDATE generated_images g
+SET shared_folder = COALESCE(NULLIF(br.folder, ''), 'default'), published_at = NOW()
+FROM batch_runs br, m
+WHERE br.batch_id = g.batch_id
+  AND br.owner_email IS NULL
+  AND br.batch_mode IN ('single', 'edit', 'compose', 'adapt', 'vector');
+
 -- Indexes (created last so they reference columns added via ALTER above)
 CREATE INDEX IF NOT EXISTS idx_generated_images_fts
     ON generated_images
@@ -358,6 +392,10 @@ CREATE INDEX IF NOT EXISTS idx_generated_images_fts
 
 CREATE INDEX IF NOT EXISTS idx_generated_images_embedding_hnsw
     ON generated_images USING hnsw (embedding vector_cosine_ops);
+
+CREATE INDEX IF NOT EXISTS idx_batch_runs_owner ON batch_runs (owner_email, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_generated_images_shared
+    ON generated_images (shared_folder) WHERE shared_folder IS NOT NULL;
 """
 
 
@@ -1311,18 +1349,30 @@ class ImageGen:
         folder: str,
         total: int,
     ) -> None:
+        owner = self._owner_email()
         with self.workspace.pool.connection() as conn:
             conn.execute(
                 """
                 INSERT INTO batch_runs
                   (batch_id, batch_name, batch_mode, prompt_template,
-                   status, total_images, output_volume_path, folder)
-                VALUES (%s, %s, 'single', %s, 'running', %s, %s, %s)
+                   status, total_images, output_volume_path, folder, owner_email, created_by)
+                VALUES (%s, %s, 'single', %s, 'running', %s, %s, %s, %s, %s)
                 ON CONFLICT (batch_id) DO NOTHING
                 """,
-                (batch_id, batch_name, prompt, total, self.output_root, folder),
+                (batch_id, batch_name, prompt, total, self.output_root, folder, owner, owner),
             )
             conn.commit()
+
+    def _owner_email(self) -> str | None:
+        """Who the persisted images belong to in the app's per-user galleries: the identity this
+        workspace client authenticates as (the notebook user, or a service principal). None if it
+        can't be resolved, which makes the rows legacy (ownerless) rows."""
+        if not hasattr(self, "_owner_cache"):
+            try:
+                self._owner_cache = (self.workspace.w.current_user.me().user_name or "").lower() or None
+            except Exception:  # noqa: BLE001 — any SDK failure just means "unknown owner"
+                self._owner_cache = None
+        return self._owner_cache
 
     def _finalize_batch_run(self, batch_id: str, successful: int) -> None:
         with self.workspace.pool.connection() as conn:

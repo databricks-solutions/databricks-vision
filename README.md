@@ -66,6 +66,8 @@ Production-ready image generation, editing, MLflow-based evaluation, and semanti
 
 **Batch flow:** the app kicks off a Databricks Job that reads inputs from a UC Volume, runs `ai_query()` against the image-generator serving endpoint, writes outputs back to a Volume, and syncs metadata + embeddings to Lakebase. The gallery shows single-gen and batch images from the same table.
 
+**Per-user galleries:** each user's images are private to them (files under `vision_images/users/<email>/`) until they publish an image to a Shared folder, which everyone can browse and search. App admins moderate Shared. See [DEPLOY.md → Per-user galleries](DEPLOY.md#per-user-galleries-and-the-shared-gallery).
+
 ## What's interesting
 
 - **MLflow multimodal judge evaluation** — every generated image is scored by MLflow 3.15 `make_judge` `{{ trace }}` judges that *see* the image (the judge calls the `get_span_image` tool to fetch the image attachment off the trace) and return a 0-5 score + rationale per dimension. Five criteria (quality, prompt, text, safe, + a user-defined custom one) are stored in an editable `eval_criteria` table and manageable from the Settings page; scores + rationales are mirrored into Lakebase for the gallery and logged to an MLflow experiment for history/comparison. See [`app/src/databricks_vision/backend/core/_eval.py`](app/src/databricks_vision/backend/core/_eval.py).

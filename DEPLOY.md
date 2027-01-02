@@ -214,7 +214,29 @@ No additional UC, Volume, or serving-endpoint grants needed for users.
 
 The app runs service-principal-only. Both file operations (UC Volumes via `ws.files.*`) and model serving calls (`/serving-endpoints/...`) use the app's auto-generated service principal regardless of any `X-Forwarded-Access-Token` header.
 
-This is the right architecture for the shared-gallery use case: every co-worker sees the same generated images regardless of their individual Unity Catalog grants. User attribution still works via the `X-Forwarded-Email` header for `created_by` stamping.
+Users never need their own Unity Catalog grants, so access to images is enforced by the app rather than by UC (see *Per-user galleries* below). The signed-in user comes from the `X-Forwarded-Email` header that the Apps proxy sets. Without a proxy (local dev) the app falls back to the identity its SDK client authenticates as.
+
+### Per-user galleries and the Shared gallery
+
+- **My gallery.** Every image belongs to the user who made it (`batch_runs.owner_email`) and is private to them, filed in their own folders.
+- **Shared.** The owner can publish an image to a Shared folder (`generated_images.shared_folder`), which makes it visible to everyone. Search covers your own images plus Shared.
+- **Batch runs** appear in two places:
+  - Your own runs are under *My gallery › Batch runs*, and their images are private by default.
+  - *Shared › Batch runs* lists legacy runs and any run with published images. Opening someone else's run shows only the images they published.
+  - A run's owner can publish images one at a time from the image dialog, or all of them at once with *Publish all to Shared*.
+- **Admins** are the comma-separated emails in the `admin_emails` bundle variable (set `BUNDLE_VAR_admin_emails` in your gitignored `deploy/<target>.env`). They can remove anyone's image from Shared, delete Shared folders, and assign an owner to a legacy image. They can't see other users' private images.
+- **Legacy images.** Images made before ownership was recorded have no owner. A one-shot migration (`legacy_shared_v1` in `_SCHEMA_SQL`, tracked in `app_migrations`) published them to the Shared folder with their old folder name, so nothing that was visible disappears. Personal galleries start empty.
+
+Files live under one directory per user. Folders and sharing are Lakebase metadata only, so publishing or refiling an image never moves a file:
+
+```
+/Volumes/<catalog>/<schema>/vision_images/
+  users/<email>/<batch_id>/...             single, edit, compose, adapt, vector and imported images
+  users/<email>/batches/<batch_id>/...     batch job outputs (the job's output_volume_path parameter)
+  brand-kits/<id>/logo.*                   brand-kit logos
+```
+
+Older files stay where they were: `vision_images/<folder>/<batch_id>/` and the `generated_images` volume. Every row stores its absolute path, and both volumes keep their grants. User-supplied Volume paths (the volume browser, Compose slots, batch inputs) can't reach another user's `users/<email>/` directory, except for files that user has published. The batch job's run-as identity needs WRITE on `vision_images`.
 
 To switch to per-user OBO for OpenAI / Responses calls, edit `_get_user_token` in [`app/src/databricks_vision/backend/core/_image_gen_dep.py`](app/src/databricks_vision/backend/core/_image_gen_dep.py).
 

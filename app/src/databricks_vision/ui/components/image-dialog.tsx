@@ -1,11 +1,13 @@
 /**
  * ImageDialog — unified image detail dialog.
- * Shows image, metadata, and actions: Delete, Edit, Compose, Adapt, Download.
+ * Shows image, metadata, sharing (owner / Shared status) and actions: Delete, Edit, Compose,
+ * Adapt, Download. Delete and Analyze are for the image's owner (or an admin).
  */
 import { useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { getBatchDetailKey, listBatchesKey } from "@/lib/api";
+import { getBatchDetailKey, listBatchesKey, listFoldersKey, useMe } from "@/lib/api";
+import { SharingPanel } from "@/components/sharing-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -66,6 +68,11 @@ export type ImageDialogImage = {
   batch_mode?: string | null;
   brand_kit_id?: number | null;
   brand_kit_name?: string | null;
+  // Per-user galleries: the owner (null = legacy, owner unknown) and the Shared folder the image
+  // is published to (null = private to its owner).
+  owner_email?: string | null;
+  shared_folder?: string | null;
+  published_by?: string | null;
 };
 
 // The four fixed built-in cells. The 5th cell ("Custom") is rendered dynamically from
@@ -127,6 +134,8 @@ interface ImageDialogProps {
 export function ImageDialog({ image, open, onClose, onDeleted, onFindSimilar }: ImageDialogProps) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { data: meData } = useMe();
+  const me = meData?.data;
 
   const [showDelete, setShowDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -136,6 +145,7 @@ export function ImageDialog({ image, open, onClose, onDeleted, onFindSimilar }: 
   function invalidateAll() {
     queryClient.invalidateQueries({ queryKey: ["/api/gallery"] });
     queryClient.invalidateQueries({ queryKey: listBatchesKey() });
+    queryClient.invalidateQueries({ queryKey: listFoldersKey() });
     if (image?.batch_id) {
       queryClient.invalidateQueries({ queryKey: getBatchDetailKey({ batch_id: image.batch_id }) });
     }
@@ -196,7 +206,8 @@ export function ImageDialog({ image, open, onClose, onDeleted, onFindSimilar }: 
       sessionStorage.setItem("edit-source-image-id", String(image.id));
       // Pre-select the source's folder on the Generate form so edits land
       // alongside the original by default. User can still change it.
-      if (image.folder) sessionStorage.setItem("edit-source-folder", image.folder);
+      // (Only for my own images: someone else's folder name means nothing in my gallery.)
+      if (image.folder && image.owner_email === me?.email) sessionStorage.setItem("edit-source-folder", image.folder);
       else sessionStorage.removeItem("edit-source-folder");
 
       // Also fetch reference image if available (from batch)
@@ -254,7 +265,7 @@ export function ImageDialog({ image, open, onClose, onDeleted, onFindSimilar }: 
     if (!image) return;
     sessionStorage.setItem("adapt-source-batch-id", image.batch_id);
     sessionStorage.setItem("adapt-source-image-id", String(image.id));
-    if (image.folder) sessionStorage.setItem("adapt-source-folder", image.folder);
+    if (image.folder && image.owner_email === me?.email) sessionStorage.setItem("adapt-source-folder", image.folder);
     else sessionStorage.removeItem("adapt-source-folder");
     navigate({ to: "/generate" });
     onClose();
@@ -267,6 +278,8 @@ export function ImageDialog({ image, open, onClose, onDeleted, onFindSimilar }: 
   // Vector (SVG) rows skip the raster pipeline: no edit / analyze / compose / adapt.
   const isVector = image.volume_path?.toLowerCase().endsWith(".svg") ?? false;
   const labels = verdictLabels(image);
+  // Changing or deleting an image is for its owner, or an admin (who can moderate Shared).
+  const canManage = !!me && (image.owner_email === me.email || me.is_admin);
 
   return (
     <>
@@ -288,6 +301,7 @@ export function ImageDialog({ image, open, onClose, onDeleted, onFindSimilar }: 
               onClick={() => setLightbox(true)}
             />
             <div className="space-y-3 text-sm">
+              <SharingPanel image={image} />
               {image.prompt && (
                 <div>
                   <p className="font-medium text-muted-foreground mb-1">Prompt</p>
@@ -420,11 +434,13 @@ export function ImageDialog({ image, open, onClose, onDeleted, onFindSimilar }: 
             </div>
           </div>
           <DialogFooter className="flex flex-wrap gap-2 sm:justify-between">
-            <Button variant="destructive" size="sm" className="text-white" onClick={() => setShowDelete(true)}>
-              <Trash2 className="h-4 w-4 mr-1" />Delete
-            </Button>
+            {canManage ? (
+              <Button variant="destructive" size="sm" className="text-white" onClick={() => setShowDelete(true)}>
+                <Trash2 className="h-4 w-4 mr-1" />Delete
+              </Button>
+            ) : <span />}
             <div className="flex flex-wrap gap-2">
-              {!isVector && (
+              {!isVector && canManage && (
                 <Button
                   variant="outline"
                   size="sm"
@@ -484,7 +500,10 @@ export function ImageDialog({ image, open, onClose, onDeleted, onFindSimilar }: 
       <Dialog open={showDelete} onOpenChange={(o) => !o && setShowDelete(false)}>
         <DialogContent>
           <DialogTitle>Delete image?</DialogTitle>
-          <DialogDescription>This will permanently delete the image and its files from the volume.</DialogDescription>
+          <DialogDescription>
+            This will permanently delete the image and its files from the volume
+            {image.shared_folder ? ", and remove it from Shared for everyone" : ""}.
+          </DialogDescription>
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowDelete(false)} disabled={deleting}>Cancel</Button>
             <Button variant="destructive" className="text-white" onClick={handleDelete} disabled={deleting}>

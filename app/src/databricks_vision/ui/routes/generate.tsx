@@ -17,6 +17,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
+import { folderLabel } from "@/lib/user";
 import { streamSSE } from "@/lib/sse";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -279,7 +280,8 @@ function GeneratePage() {
 
   // Folders
   const { data: foldersData } = useListFolders();
-  const folders = foldersData?.data ?? [];
+  // Only my own folders: new images are always filed in the creator's gallery (Shared is for publishing).
+  const folders = (foldersData?.data ?? []).filter((f) => !f.shared);
 
   // Brand kits (stored as style guidelines; managed in /settings)
   const { data: guidelinesData, isLoading: kitsLoading } = useListStyleGuidelines();
@@ -959,7 +961,7 @@ function GeneratePage() {
 
               <div className="space-y-2">
                 <Label>Save to folder</Label>
-                <Select value={folder} onValueChange={setFolder}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{folders.map((f: any) => (<SelectItem key={f.name} value={f.name}>{f.name}</SelectItem>))}{folders.length === 0 && <SelectItem value="default">default</SelectItem>}</SelectContent></Select>
+                <Select value={folder} onValueChange={setFolder}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{folders.map((f: any) => (<SelectItem key={f.name} value={f.name}>{folderLabel(f.name)}</SelectItem>))}{folders.length === 0 && <SelectItem value="default">{folderLabel("default")}</SelectItem>}</SelectContent></Select>
                 {sourceBatchId && sourceImageId && (
                   <p className="text-[10px] text-muted-foreground">Editing from gallery — defaults to the source's folder.</p>
                 )}

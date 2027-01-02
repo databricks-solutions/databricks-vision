@@ -44,14 +44,12 @@ def _get_user_ws(
     `files` scope the Files API requires, so OBO-bound `ws.files.download` returns
     "Invalid scope, required scopes: files" even when the user has the access
     granted. Routing file ops through the SP (which has the necessary Volume
-    grants applied at deploy time) is also the right architecture for the
-    shared-asset use case — every co-worker sees the same gallery regardless of
-    their UC privileges.
+    grants applied at deploy time) also means users need no UC privileges of
+    their own.
 
-    User attribution is still available via the X-Forwarded-Email header (set by
-    the Apps proxy) when a route needs to stamp `created_by` etc. Per-user
-    compute attribution still works because the OpenAI/Responses path uses
-    `vw.openai_for_token(<obo_token>)` directly, not this helper.
+    Because the SP can read every file, who-sees-what is enforced in the app:
+    per-user galleries, the Shared gallery and the Volume path guard live in
+    core/_access.py, keyed on the X-Forwarded-Email header the Apps proxy sets.
     """
     return request.app.state.workspace_client
 

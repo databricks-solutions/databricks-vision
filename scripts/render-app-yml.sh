@@ -21,8 +21,10 @@ CATALOG=$(jq -er '.variables.catalog.value' <<<"$SUMMARY")
 SCHEMA_NAME=$(jq -er '.variables.schema_name.value' <<<"$SUMMARY")
 EMBEDDING_ENDPOINT_NAME=$(jq -er '.variables.embedding_endpoint_name.value' <<<"$SUMMARY")
 EVAL_EXPERIMENT=$(jq -er '.variables.eval_experiment.value' <<<"$SUMMARY")
-export LAKEBASE_ENDPOINT CATALOG SCHEMA_NAME EMBEDDING_ENDPOINT_NAME EVAL_EXPERIMENT
-mask "$LAKEBASE_ENDPOINT"; mask "$CATALOG"; mask "$SCHEMA_NAME"
+# Optional (defaults to ""): no admins means nobody can moderate Shared or assign legacy owners.
+ADMIN_EMAILS=$(jq -r '.variables.admin_emails.value // ""' <<<"$SUMMARY")
+export LAKEBASE_ENDPOINT CATALOG SCHEMA_NAME EMBEDDING_ENDPOINT_NAME EVAL_EXPERIMENT ADMIN_EMAILS
+mask "$LAKEBASE_ENDPOINT"; mask "$CATALOG"; mask "$SCHEMA_NAME"; mask "$ADMIN_EMAILS"
 
 envsubst < app/app.yml.template > app/app.yml
 echo "  Rendered app/app.yml for target=$TARGET"

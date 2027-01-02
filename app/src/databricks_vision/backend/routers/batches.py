@@ -5,11 +5,13 @@ from datetime import datetime, timezone
 from io import BytesIO
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from ..core import Dependencies
+from ..core._access import guard_volume_path, require_batch_owner, require_visible_batch
+from ..core._folders import ensure_folder, normalize_folder_name
 from ..core._image_validation import validate_tool_request
 from ..models import (
     BatchCreate,
@@ -17,6 +19,7 @@ from ..models import (
     BatchRunOut,
     GeneratedImageOut,
     ImageVersionOut,
+    PublishRequest,
     RegenerateRequest,
     RegenerateResponse,
 )
@@ -39,24 +42,66 @@ def _pg_execute(pool: ConnectionPool, sql: str, params: tuple = ()) -> None:
         conn.commit()
 
 
+_HAS_SHARED = """EXISTS (SELECT 1 FROM generated_images s
+                          WHERE s.batch_id = br.batch_id AND s.shared_folder IS NOT NULL)"""
+_BATCH_SCOPES = {
+    # The runs in My gallery › Batch runs.
+    "mine": "br.owner_email = %(me)s",
+    # Shared › Batch runs: legacy runs (no owner, visible to everyone) and any run with at least
+    # one published image — someone else's run then shows only its published images.
+    "shared": f"(br.owner_email IS NULL OR {_HAS_SHARED})",
+    "all": f"(br.owner_email = %(me)s OR br.owner_email IS NULL OR {_HAS_SHARED})",
+}
+
+
 @router.get("", response_model=list[BatchRunOut], operation_id="listBatches")
-def list_batches(db: Dependencies.DB):
-    rows = _pg_fetch(db, """
+def list_batches(db: Dependencies.DB, user: Dependencies.User, scope: str = "all"):
+    """Batch runs the caller can see (`scope=mine|shared|all`). Image counts cover only the images
+    the caller can see; `shared_images` counts the run's published ones."""
+    if scope not in _BATCH_SCOPES:
+        raise HTTPException(400, "scope must be 'mine', 'shared' or 'all'")
+    visible = "(br.owner_email = %(me)s OR br.owner_email IS NULL OR g.shared_folder IS NOT NULL)"
+    rows = _pg_fetch(db, f"""
         SELECT br.*,
-               COUNT(g.id) AS total_images,
-               COUNT(g.id) FILTER (WHERE g.status = 'success') AS successful_images
+               COUNT(g.id) FILTER (WHERE {visible}) AS total_images,
+               COUNT(g.id) FILTER (WHERE g.status = 'success' AND {visible}) AS successful_images,
+               COUNT(g.id) FILTER (WHERE g.shared_folder IS NOT NULL) AS shared_images
         FROM batch_runs br
         LEFT JOIN generated_images g ON g.batch_id = br.batch_id
+        WHERE {_BATCH_SCOPES[scope]}
         GROUP BY br.batch_id
         ORDER BY br.created_at DESC
-    """)
+    """, {"me": user.email})
     return [BatchRunOut(**r) for r in rows]
+
+
+@router.post("/{batch_id}/publish", operation_id="publishBatch")
+def publish_batch(batch_id: str, body: PublishRequest, db: Dependencies.DB, user: Dependencies.User):
+    """Publish every successful image of my run that isn't in Shared yet to one Shared folder
+    (created if needed). Images already published keep their folder. Admins may do this for legacy
+    runs. No files move."""
+    row = require_visible_batch(db, user, batch_id)
+    if not (row["owner_email"] == user.email or (user.is_admin and row["owner_email"] is None)):
+        raise HTTPException(403, "Only the run's owner can publish it")
+    if not body.folder.strip():
+        raise HTTPException(400, "Pick a Shared folder")
+    folder = normalize_folder_name(body.folder)
+    ensure_folder(db, folder, owner=None, created_by=user.email)
+    published = _pg_fetch(
+        db,
+        """UPDATE generated_images SET shared_folder = %s, published_at = NOW(), published_by = %s
+           WHERE batch_id = %s AND status = 'success' AND shared_folder IS NULL
+           RETURNING id""",
+        (folder, user.email, batch_id),
+    )
+    return {"batch_id": batch_id, "folder": folder, "published": len(published)}
 
 
 @router.post("", response_model=BatchRunOut, operation_id="createBatch")
 def create_batch(
     body: BatchCreate,
-    user_ws: Dependencies.UserClient,
+    request: Request,
+    user: Dependencies.User,
     ws: Dependencies.Client,
     config: Dependencies.Config,
     db: Dependencies.DB,
@@ -79,15 +124,19 @@ def create_batch(
         body.image_model or config.image_model, background, quality, size,
     )
 
+    # The job reads these as its own identity: keep them out of other users' private files.
+    for path in (body.input_volume_path, body.source_image_path, body.reference_image_path):
+        if path:
+            guard_volume_path(request, user, path)
+
     batch_id = str(uuid.uuid4())[:8]
-    try:
-        user_email = user_ws.current_user.me().user_name or "unknown"
-    except Exception as e:
-        raise HTTPException(500, f"Failed to get current user: {e}")
+    # The signed-in user (X-Forwarded-Email); the SP-bound client's current_user.me() would
+    # name the service principal.
+    user_email = user.email
 
     now = datetime.now(timezone.utc)
     ref_path = body.reference_image_path or ""
-    output_path = f"{config.output_volume}/{batch_id}"
+    output_path = f"{config.user_root(user_email)}/batches/{batch_id}"
 
     if not config.batch_gen_job_id:
         raise HTTPException(
@@ -105,6 +154,7 @@ def create_batch(
         "batch_name": batch_name,
         "reference_image_path": ref_path,
         "created_by": user_email,
+        "output_volume_path": output_path,
         "batch_mode": body.batch_mode,
         "size": size,
         "quality": quality,
@@ -141,13 +191,13 @@ def create_batch(
            (batch_id, batch_name, batch_mode, input_volume_path, source_image_path,
             reference_image_path, prompt_template, size, quality, image_model,
             output_format, background, style_guideline_id,
-            status, created_at, created_by, output_volume_path, job_run_id)
+            status, created_at, created_by, owner_email, output_volume_path, job_run_id)
            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                   'running', %s, %s, %s, %s)""",
+                   'running', %s, %s, %s, %s, %s)""",
         (batch_id, batch_name, body.batch_mode, input_path, body.source_image_path or "",
          ref_path, body.prompt_template or "", size, quality, image_model,
          output_format, background, style_guideline_id,
-         now, user_email, output_path, run.run_id),
+         now, user_email, user_email, output_path, run.run_id),
     )
 
     return BatchRunOut(
@@ -173,10 +223,13 @@ def create_batch(
 
 
 @router.get("/{batch_id}", response_model=BatchDetailOut, operation_id="getBatchDetail")
-def get_batch_detail(batch_id: str, db: Dependencies.DB):
+def get_batch_detail(batch_id: str, db: Dependencies.DB, user: Dependencies.User):
+    access = require_visible_batch(db, user, batch_id)
     batches = _pg_fetch(db, "SELECT * FROM batch_runs WHERE batch_id = %s", (batch_id,))
     if not batches:
         raise HTTPException(404, "Batch not found")
+    # Someone else's batch shows only the images they published from it.
+    only_shared = access["owner_email"] not in (None, user.email)
 
     images = _pg_fetch(
         db,
@@ -185,7 +238,7 @@ def get_batch_detail(batch_id: str, db: Dependencies.DB):
                   g.input_image_path, g.description, g.tags, g.thumbnail_path,
                   g.evaluation, g.metrics, g.missing_elements, g.safety_flags,
                   g.brand_conflicts, g.improved_prompt, g.criteria_evaluation, g.image_model,
-                  br.batch_mode, br.folder,
+                  br.batch_mode, br.folder, br.owner_email, g.shared_folder,
                   br.style_guideline_id AS brand_kit_id, sg.name AS brand_kit_name,
                   COALESCE(v.max_ver, 0) AS version_count
            FROM generated_images g
@@ -196,9 +249,9 @@ def get_batch_detail(batch_id: str, db: Dependencies.DB):
                FROM image_versions
                GROUP BY batch_id, image_id
            ) v ON v.batch_id = g.batch_id AND v.image_id = g.id
-           WHERE g.batch_id = %s
+           WHERE g.batch_id = %s AND (NOT %s OR g.shared_folder IS NOT NULL)
            ORDER BY g.image_name""",
-        (batch_id,),
+        (batch_id, only_shared),
     )
 
     def _coerce(img: dict) -> dict:
@@ -233,7 +286,9 @@ def get_batch_status(
     batch_id: str,
     ws: Dependencies.Client,
     db: Dependencies.DB,
+    user: Dependencies.User,
 ):
+    require_visible_batch(db, user, batch_id)
     batches = _pg_fetch(db, "SELECT * FROM batch_runs WHERE batch_id = %s", (batch_id,))
     if not batches:
         raise HTTPException(404, "Batch not found")
@@ -274,10 +329,8 @@ def get_batch_status(
 
 
 @router.delete("/{batch_id}", operation_id="deleteBatch")
-def delete_batch(batch_id: str, db: Dependencies.DB):
-    batches = _pg_fetch(db, "SELECT batch_id FROM batch_runs WHERE batch_id = %s", (batch_id,))
-    if not batches:
-        raise HTTPException(404, "Batch not found")
+def delete_batch(batch_id: str, db: Dependencies.DB, user: Dependencies.User):
+    require_batch_owner(db, user, batch_id)
     _pg_execute(db, "DELETE FROM batch_runs WHERE batch_id = %s", (batch_id,))
 
 
@@ -286,7 +339,8 @@ def delete_batch(batch_id: str, db: Dependencies.DB):
     response_model=list[ImageVersionOut],
     operation_id="listImageVersions",
 )
-def list_image_versions(batch_id: str, image_id: int, db: Dependencies.DB):
+def list_image_versions(batch_id: str, image_id: int, db: Dependencies.DB, user: Dependencies.User):
+    require_visible_batch(db, user, batch_id)
     rows = _pg_fetch(
         db,
         "SELECT * FROM image_versions WHERE batch_id = %s AND image_id = %s ORDER BY version",
@@ -307,7 +361,9 @@ def regenerate_image(
     ws: Dependencies.Client,
     config: Dependencies.Config,
     db: Dependencies.DB,
+    user: Dependencies.User,
 ):
+    require_batch_owner(db, user, batch_id)
     images = _pg_fetch(
         db,
         "SELECT * FROM generated_images WHERE batch_id = %s AND id = %s",
@@ -392,7 +448,8 @@ def regenerate_image(
     new_volume_path = None
     if output_b64 and status == "success":
         img_bytes = base64.b64decode(output_b64)
-        batch_output_path = f"{config.output_volume}/{batch_id}"
+        # Next to the batch's other outputs: users/<owner>/batches/<id>, or the legacy volume.
+        batch_output_path = batch.get("output_volume_path") or f"{config.output_volume}/{batch_id}"
         filename = f"{image['image_name']}_generated_v{next_version}.jpeg"
         new_volume_path = f"{batch_output_path}/{filename}"
         try:

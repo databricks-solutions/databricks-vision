@@ -14,10 +14,18 @@ from psycopg_pool import ConnectionPool
 from sse_starlette.sse import EventSourceResponse
 
 from ..core import Dependencies
+from ..core._access import (
+    CurrentUser,
+    normalize_identity,
+    require_batch_owner,
+    require_image_owner,
+    require_visible_image,
+)
 from ..core._background import spawn_bg
 from ..core._eval import metrics_json
+from ..core._folders import DEFAULT_FOLDER, ensure_folder, normalize_folder_name
 from ..core._image_gen_dep import get_sp_token
-from ..models import FolderCreate, FolderOut, GeneratedImageOut
+from ..models import AssignOwnerRequest, FolderCreate, FolderOut, GeneratedImageOut, PublishRequest
 from .style_guidelines import ScoringCriteria, batch_scoring_criteria
 
 router = APIRouter(tags=["gallery"])
@@ -103,7 +111,8 @@ _IMAGE_SELECT = """
            g.evaluation, g.metrics, g.missing_elements, g.safety_flags,
            g.brand_conflicts, g.improved_prompt, g.criteria_evaluation, g.image_model,
            br.batch_mode, br.batch_name, br.folder, br.created_at,
-           br.style_guideline_id AS brand_kit_id, sg.name AS brand_kit_name
+           br.style_guideline_id AS brand_kit_id, sg.name AS brand_kit_name,
+           br.owner_email, g.shared_folder, g.published_at, g.published_by
     FROM generated_images g
     JOIN batch_runs br ON br.batch_id = g.batch_id
     LEFT JOIN style_guidelines sg ON sg.id = br.style_guideline_id
@@ -114,47 +123,58 @@ _GALLERY_SELECT = _IMAGE_SELECT + "WHERE g.status = 'success'"
 @router.get("/gallery", response_model=list[GeneratedImageOut], operation_id="listGalleryImages")
 def list_images(
     db: Dependencies.DB,
+    user: Dependencies.User,
+    scope: str = "mine",
     folder: str | None = None,
     batch_id: str | None = None,
     mode: str | None = None,
     page: int = 1,
     limit: int = 50,
 ):
+    """`scope=mine` lists the caller's own images (`folder` = one of their folders);
+    `scope=shared` lists everything published to Shared (`folder` = a shared folder), whatever
+    mode made it. Newest first; shared images by when they were published."""
     offset = (page - 1) * limit
     where = []
-    params: list = []
+    params: dict = {"me": user.email}
 
-    if folder:
-        where.append("br.folder = %s")
-        params.append(folder)
+    if scope == "shared":
+        where.append("g.shared_folder IS NOT NULL")
+        if folder:
+            where.append("g.shared_folder = %(folder)s")
+            params["folder"] = folder
+        order = "COALESCE(g.published_at, br.created_at) DESC"
+    elif scope == "mine":
+        where.append("br.owner_email = %(me)s")
+        if folder:
+            where.append("br.folder = %(folder)s")
+            params["folder"] = folder
+        order = "br.created_at DESC"
+    else:
+        raise HTTPException(400, "scope must be 'mine' or 'shared'")
     if batch_id:
-        where.append("g.batch_id = %s")
-        params.append(batch_id)
+        where.append("g.batch_id = %(batch_id)s")
+        params["batch_id"] = batch_id
     if mode == "single":
         where.append(f"br.batch_mode IN ({_SINGLE_IMAGE_MODES_SQL})")
     elif mode:
-        where.append("br.batch_mode = %s")
-        params.append(mode)
+        where.append("br.batch_mode = %(mode)s")
+        params["mode"] = mode
 
-    extra_where = (" AND " + " AND ".join(where)) if where else ""
-    sql = f"{_GALLERY_SELECT} {extra_where} ORDER BY br.created_at DESC LIMIT %s OFFSET %s"
-    params.extend([limit, offset])
+    extra_where = " AND " + " AND ".join(where)
+    sql = f"{_GALLERY_SELECT} {extra_where} ORDER BY {order} LIMIT %(limit)s OFFSET %(offset)s"
+    params.update(limit=limit, offset=offset)
 
-    rows = _pg_fetch(db, sql, tuple(params))
+    rows = _pg_fetch(db, sql, params)
     return [_row_to_gen_image(r) for r in rows]
 
 
 @router.delete("/gallery/{batch_id}/{image_id}", operation_id="deleteGalleryImage")
-def delete_image(batch_id: str, image_id: int, db: Dependencies.DB, ws: Dependencies.UserClient):
-    rows = _pg_fetch(
-        db,
-        "SELECT g.volume_path, g.thumbnail_path, br.batch_mode FROM generated_images g JOIN batch_runs br ON br.batch_id = g.batch_id WHERE g.batch_id = %s AND g.id = %s",
-        (batch_id, image_id),
-    )
-    if not rows:
-        raise HTTPException(404, "Image not found")
-
-    image = rows[0]
+def delete_image(
+    batch_id: str, image_id: int, db: Dependencies.DB, ws: Dependencies.UserClient, user: Dependencies.User,
+):
+    """Owner or admin. Deleting removes the image everywhere, including Shared."""
+    image = require_image_owner(db, user, batch_id, image_id)
 
     # Track parent dirs of every file we delete so we can sweep them after.
     parent_dirs: set[str] = set()
@@ -209,7 +229,10 @@ def _image_response(content: bytes, path: str) -> Response:
 
 
 @router.get("/gallery/{batch_id}/{image_id}/file", operation_id="getGalleryImageFile")
-def get_image_file(batch_id: str, image_id: int, db: Dependencies.DB, ws: Dependencies.UserClient):
+def get_image_file(
+    batch_id: str, image_id: int, db: Dependencies.DB, ws: Dependencies.UserClient, user: Dependencies.User,
+):
+    require_visible_image(db, user, batch_id, image_id)
     rows = _pg_fetch(
         db, "SELECT volume_path FROM generated_images WHERE batch_id = %s AND id = %s", (batch_id, image_id)
     )
@@ -226,7 +249,10 @@ def get_image_file(batch_id: str, image_id: int, db: Dependencies.DB, ws: Depend
 
 
 @router.get("/gallery/{batch_id}/{image_id}/thumbnail", operation_id="getGalleryThumbnail")
-def get_image_thumbnail(batch_id: str, image_id: int, db: Dependencies.DB, ws: Dependencies.UserClient):
+def get_image_thumbnail(
+    batch_id: str, image_id: int, db: Dependencies.DB, ws: Dependencies.UserClient, user: Dependencies.User,
+):
+    require_visible_image(db, user, batch_id, image_id)
     rows = _pg_fetch(
         db,
         "SELECT thumbnail_path, volume_path FROM generated_images WHERE batch_id = %s AND id = %s",
@@ -249,105 +275,248 @@ def get_image_thumbnail(batch_id: str, image_id: int, db: Dependencies.DB, ws: D
 
 
 # --- Folders ---
-
-@router.get("/folders", response_model=list[FolderOut], operation_id="listFolders")
-def list_folders(db: Dependencies.DB):
-    rows = _pg_fetch(
-        db,
-        f"""SELECT f.id, f.name, f.created_at,
-                  COUNT(g.id) AS image_count
-           FROM folders f
-           LEFT JOIN batch_runs br ON br.folder = f.name AND br.batch_mode IN ({_SINGLE_IMAGE_MODES_SQL})
-           LEFT JOIN generated_images g ON g.batch_id = br.batch_id AND g.status = 'success'
-           GROUP BY f.id, f.name, f.created_at
-           ORDER BY f.name""",
-    )
-    return [FolderOut(**r) for r in rows]
+# Personal folders (folders.owner_email = the caller; "default" always exists) file the caller's
+# own images; Shared folders (owner_email NULL) hold published images. Folders are DB metadata
+# only — see core/_folders.py.
 
 
-@router.post("/folders", response_model=FolderOut, operation_id="createFolder")
-def create_folder(body: FolderCreate, db: Dependencies.DB):
-    name = body.name.strip().lower().replace(" ", "_")
-    if not name:
-        raise HTTPException(400, "Folder name cannot be empty")
-    _pg_execute(
-        db,
-        "INSERT INTO folders (name) VALUES (%s) ON CONFLICT DO NOTHING",
-        (name,),
-    )
-    rows = _pg_fetch(db, "SELECT id, name, created_at FROM folders WHERE name = %s", (name,))
-    return FolderOut(id=rows[0]["id"], name=rows[0]["name"], created_at=rows[0]["created_at"])
-
-
-@router.delete("/folders/{name}", operation_id="deleteFolder")
-def delete_folder(name: str, db: Dependencies.DB, ws: Dependencies.UserClient):
-    """Hard-delete a folder: remove every batch in it, every generated_images +
-    image_versions row (via FK cascade), and every Volume file referenced by those
-    rows. SQL goes first (transactionally safe — a dead row pointing at a missing
-    file is worse than an orphan file the admin can sweep). File deletes are
-    best-effort and do not abort the operation if a single one fails.
-    """
-    if name == "default":
-        raise HTTPException(400, "Cannot delete the default folder")
-
-    # Step 1 — collect every file the folder references before we drop the rows.
+def _folder_files(db, where: str, params: dict) -> list[str]:
+    """Every Volume file (image, thumbnail, older versions) of the batches matching *where*."""
     files = _pg_fetch(
         db,
-        """SELECT g.volume_path, g.thumbnail_path
-           FROM generated_images g
-           JOIN batch_runs br ON br.batch_id = g.batch_id
-           WHERE br.folder = %s""",
-        (name,),
+        f"""SELECT g.volume_path, g.thumbnail_path
+            FROM generated_images g JOIN batch_runs br ON br.batch_id = g.batch_id
+            WHERE {where}""",
+        params,
     )
     version_files = _pg_fetch(
         db,
-        """SELECT iv.volume_path
-           FROM image_versions iv
-           JOIN batch_runs br ON br.batch_id = iv.batch_id
-           WHERE br.folder = %s""",
-        (name,),
+        f"""SELECT iv.volume_path
+            FROM image_versions iv
+            JOIN batch_runs br ON br.batch_id = iv.batch_id
+            JOIN generated_images g ON g.batch_id = iv.batch_id AND g.id = iv.image_id
+            WHERE {where}""",
+        params,
     )
+    paths = [r[c] for r in files for c in ("volume_path", "thumbnail_path") if r.get(c)]
+    paths += [r["volume_path"] for r in version_files if r.get("volume_path")]
+    return paths
 
-    paths: list[str] = []
-    for r in files:
-        if r.get("volume_path"):
-            paths.append(r["volume_path"])
-        if r.get("thumbnail_path"):
-            paths.append(r["thumbnail_path"])
-    for r in version_files:
-        if r.get("volume_path"):
-            paths.append(r["volume_path"])
 
-    # Step 2 — drop the rows. FK ON DELETE CASCADE on generated_images / image_versions
-    # means deleting batch_runs takes everything with it.
-    _pg_execute(db, "DELETE FROM batch_runs WHERE folder = %s", (name,))
-    _pg_execute(db, "DELETE FROM folders WHERE name = %s", (name,))
-
-    # Step 3 — best-effort sweep. Orphan files are recoverable; dead rows aren't.
+def _sweep(ws, paths: list[str]) -> tuple[int, int]:
+    """Best-effort file deletes. Orphan files are recoverable; dead rows aren't."""
     deleted = failed = 0
-    for p in paths:
+    for p in dict.fromkeys(paths):
         try:
             ws.files.delete(p)
             deleted += 1
-        except Exception:
+        except Exception:  # noqa: BLE001 — a missing file must not abort the sweep
             failed += 1
-    return {
-        "deleted": True,
-        "rows_deleted": len(files),
-        "files_deleted": deleted,
-        "files_failed": failed,
-    }
+    return deleted, failed
+
+
+@router.get("/folders", response_model=list[FolderOut], operation_id="listFolders")
+def list_folders(db: Dependencies.DB, user: Dependencies.User):
+    """The caller's folders (`shared=false`, "default" first), then the Shared folders
+    (`shared=true`). Counts are images the caller would see in that folder."""
+    ensure_folder(db, DEFAULT_FOLDER, owner=user.email, created_by=user.email)
+    personal = _pg_fetch(
+        db,
+        f"""SELECT f.id, f.name, f.created_at, f.created_by, FALSE AS shared,
+                   COUNT(g.id) AS image_count
+            FROM folders f
+            LEFT JOIN batch_runs br ON br.owner_email = f.owner_email AND br.folder = f.name
+                 AND br.batch_mode IN ({_SINGLE_IMAGE_MODES_SQL})
+            LEFT JOIN generated_images g ON g.batch_id = br.batch_id AND g.status = 'success'
+            WHERE f.owner_email = %(me)s
+            GROUP BY f.id, f.name, f.created_at, f.created_by
+            ORDER BY (f.name = 'default') DESC, f.name""",
+        {"me": user.email},
+    )
+    shared = _pg_fetch(
+        db,
+        """SELECT f.id, f.name, f.created_at, f.created_by, TRUE AS shared,
+                  COUNT(g.id) AS image_count
+           FROM folders f
+           LEFT JOIN generated_images g ON g.shared_folder = f.name AND g.status = 'success'
+           WHERE f.owner_email IS NULL
+           GROUP BY f.id, f.name, f.created_at, f.created_by
+           ORDER BY f.name""",
+    )
+    return [FolderOut(**r) for r in personal + shared]
+
+
+@router.post("/folders", response_model=FolderOut, operation_id="createFolder")
+def create_folder(body: FolderCreate, db: Dependencies.DB, user: Dependencies.User):
+    """Create one of the caller's folders, or (`shared=true`) a Shared folder anyone can publish to."""
+    if not body.name.strip():
+        raise HTTPException(400, "Folder name cannot be empty")
+    name = normalize_folder_name(body.name)
+    owner = None if body.shared else user.email
+    ensure_folder(db, name, owner=owner, created_by=user.email)
+    rows = _pg_fetch(
+        db,
+        """SELECT id, name, created_at, created_by FROM folders
+           WHERE COALESCE(owner_email, '') = %s AND name = %s""",
+        (owner or "", name),
+    )
+    return FolderOut(**rows[0], shared=body.shared)
+
+
+@router.delete("/folders/{name}", operation_id="deleteFolder")
+def delete_folder(
+    name: str, db: Dependencies.DB, ws: Dependencies.UserClient, user: Dependencies.User, shared: bool = False,
+):
+    """Delete a folder.
+
+    - One of my folders: hard-deletes every image in it (rows, then a best-effort file sweep).
+      Refused while any of them is published, so deleting never silently empties Shared.
+    - A Shared folder (admins, or its creator when it is empty): unpublishes the owned images in it
+      (they stay in their owners' galleries) and hard-deletes the legacy images in it, which have
+      no owner to fall back to.
+    """
+    if not shared:
+        if name == DEFAULT_FOLDER:
+            raise HTTPException(400, "Cannot delete the default folder")
+        scope = {"me": user.email, "name": name}
+        where = "br.owner_email = %(me)s AND br.folder = %(name)s"
+        published = _pg_fetch(
+            db,
+            f"""SELECT COUNT(*) AS cnt FROM generated_images g JOIN batch_runs br ON br.batch_id = g.batch_id
+                WHERE {where} AND g.shared_folder IS NOT NULL""",
+            scope,
+        )[0]["cnt"]
+        if published:
+            raise HTTPException(
+                409, f"{published} image(s) in this folder are published to Shared; unpublish them first",
+            )
+        paths = _folder_files(db, where, scope)
+        rows = _pg_fetch(
+            db,
+            f"SELECT COUNT(*) AS cnt FROM generated_images g JOIN batch_runs br ON br.batch_id = g.batch_id WHERE {where}",
+            scope,
+        )[0]["cnt"]
+        _pg_execute(db, "DELETE FROM batch_runs WHERE owner_email = %(me)s AND folder = %(name)s", scope)
+        _pg_execute(db, "DELETE FROM folders WHERE owner_email = %(me)s AND name = %(name)s", scope)
+        deleted, failed = _sweep(ws, paths)
+        return {"deleted": True, "rows_deleted": rows, "unpublished": 0,
+                "files_deleted": deleted, "files_failed": failed}
+
+    folder = _pg_fetch(db, "SELECT created_by FROM folders WHERE owner_email IS NULL AND name = %s", (name,))
+    if not folder:
+        raise HTTPException(404, "Shared folder not found")
+    count = _pg_fetch(db, "SELECT COUNT(*) AS cnt FROM generated_images WHERE shared_folder = %s", (name,))[0]["cnt"]
+    is_empty_own = count == 0 and folder[0].get("created_by") == user.email
+    if not (user.is_admin or is_empty_own):
+        raise HTTPException(403, "Only an admin can delete a Shared folder that has images in it")
+
+    scope = {"name": name}
+    legacy = "g.shared_folder = %(name)s AND br.owner_email IS NULL"
+    paths = _folder_files(db, legacy, scope)
+    legacy_rows = _pg_fetch(
+        db,
+        f"""SELECT g.batch_id, g.id FROM generated_images g JOIN batch_runs br ON br.batch_id = g.batch_id
+            WHERE {legacy}""",
+        scope,
+    )
+    for r in legacy_rows:
+        _pg_execute(db, "DELETE FROM generated_images WHERE batch_id = %s AND id = %s", (r["batch_id"], r["id"]))
+    # Single-image runs are now empty; drop them like delete_image does.
+    _pg_execute(
+        db,
+        f"""DELETE FROM batch_runs br WHERE br.owner_email IS NULL
+              AND br.batch_mode IN ({_SINGLE_IMAGE_MODES_SQL})
+              AND NOT EXISTS (SELECT 1 FROM generated_images g WHERE g.batch_id = br.batch_id)""",
+    )
+    unpublished = _pg_fetch(
+        db,
+        """UPDATE generated_images SET shared_folder = NULL, published_at = NULL, published_by = NULL
+           WHERE shared_folder = %s RETURNING id""",
+        (name,),
+    )
+    _pg_execute(db, "DELETE FROM folders WHERE owner_email IS NULL AND name = %s", (name,))
+    deleted, failed = _sweep(ws, paths)
+    return {"deleted": True, "rows_deleted": len(legacy_rows), "unpublished": len(unpublished),
+            "files_deleted": deleted, "files_failed": failed}
+
+
+# --- Sharing + ownership ---
+
+
+def _refreshed(db, batch_id: str, image_id: int) -> GeneratedImageOut:
+    rows = _pg_fetch(db, f"{_IMAGE_SELECT} WHERE g.batch_id = %s AND g.id = %s", (batch_id, image_id))
+    return _row_to_gen_image(rows[0])
+
+
+@router.post("/gallery/{batch_id}/{image_id}/publish", response_model=GeneratedImageOut, operation_id="publishImage")
+def publish_image(batch_id: str, image_id: int, body: PublishRequest, db: Dependencies.DB, user: Dependencies.User):
+    """Publish one of my images to a Shared folder (created if needed), or move it to another
+    Shared folder. Admins may also move legacy images between Shared folders. No files move."""
+    row = require_visible_image(db, user, batch_id, image_id)
+    if not (row["owner_email"] == user.email or (user.is_admin and row["owner_email"] is None)):
+        raise HTTPException(403, "Only the image's owner can publish it")
+    if not body.folder.strip():
+        raise HTTPException(400, "Pick a Shared folder")
+    folder = normalize_folder_name(body.folder)
+    ensure_folder(db, folder, owner=None, created_by=user.email)
+    _pg_execute(
+        db,
+        """UPDATE generated_images SET shared_folder = %s, published_at = NOW(), published_by = %s
+           WHERE batch_id = %s AND id = %s""",
+        (folder, user.email, batch_id, image_id),
+    )
+    return _refreshed(db, batch_id, image_id)
+
+
+@router.delete("/gallery/{batch_id}/{image_id}/publish", response_model=GeneratedImageOut, operation_id="unpublishImage")
+def unpublish_image(batch_id: str, image_id: int, db: Dependencies.DB, user: Dependencies.User):
+    """Take an image out of Shared (owner or admin). It stays in its owner's gallery. A legacy
+    image has no owner's gallery to fall back to, so it needs an owner first (or delete it)."""
+    row = require_image_owner(db, user, batch_id, image_id)
+    if row["owner_email"] is None:
+        raise HTTPException(409, "This legacy image has no owner; assign one before unpublishing, or delete it")
+    _pg_execute(
+        db,
+        """UPDATE generated_images SET shared_folder = NULL, published_at = NULL, published_by = NULL
+           WHERE batch_id = %s AND id = %s""",
+        (batch_id, image_id),
+    )
+    return _refreshed(db, batch_id, image_id)
+
+
+@router.patch("/gallery/{batch_id}/owner", operation_id="assignOwner")
+def assign_owner(batch_id: str, body: AssignOwnerRequest, db: Dependencies.DB, user: Dependencies.User):
+    """Admins: give a legacy run (made before ownership was recorded) its owner. The images join
+    that user's gallery, in a folder of the same name, and stay published. Files don't move."""
+    if not user.is_admin:
+        raise HTTPException(403, "Only admins can assign owners")
+    email = normalize_identity(body.email)
+    if not email or "@" not in email:
+        raise HTTPException(400, "Enter the owner's email address")
+    rows = _pg_fetch(db, "SELECT owner_email, folder FROM batch_runs WHERE batch_id = %s", (batch_id,))
+    if not rows:
+        raise HTTPException(404, "Batch not found")
+    if rows[0]["owner_email"] is not None:
+        raise HTTPException(409, "This run already has an owner")
+    folder = rows[0].get("folder") or DEFAULT_FOLDER
+    ensure_folder(db, folder, owner=email, created_by=user.email)
+    _pg_execute(
+        db, "UPDATE batch_runs SET owner_email = %s, folder = %s WHERE batch_id = %s", (email, folder, batch_id),
+    )
+    return {"batch_id": batch_id, "owner_email": email}
 
 
 @router.post("/gallery/analyze", operation_id="analyzeGalleryImages")
 async def analyze_images(
     request: Request,
+    user: Dependencies.User,
     batch_id: str = Form(...),
 ):
-    """Backfill description, tags, thumbnails, and full eval for batch images."""
+    """Backfill description, tags, thumbnails, and full eval for batch images (owner or admin)."""
     pool: ConnectionPool = request.app.state.db_pool
     if not pool:
         raise HTTPException(500, "Database not available")
+    require_batch_owner(pool, user, batch_id)
 
     cfg = request.app.state.config
     vw = request.app.state.vision_workspace
@@ -465,6 +634,7 @@ async def analyze_single_image(
     request: Request,
     batch_id: str,
     image_id: int,
+    user: Dependencies.User,
 ):
     """Re-run analyzer + embed for one image. Used as a manual fallback when
     Phase 2 didn't fire or the analyzer 429'd. Synchronous (~5–10s) so the
@@ -473,6 +643,7 @@ async def analyze_single_image(
     pool: ConnectionPool = request.app.state.db_pool
     if not pool:
         raise HTTPException(500, "Database not available")
+    require_image_owner(pool, user, batch_id, image_id)
 
     rows = _pg_fetch(
         pool,
@@ -581,6 +752,10 @@ def _row_to_gen_image(row: dict) -> GeneratedImageOut:
         batch_mode=row.get("batch_mode"),
         brand_kit_id=row.get("brand_kit_id"),
         brand_kit_name=row.get("brand_kit_name"),
+        owner_email=row.get("owner_email"),
+        shared_folder=row.get("shared_folder"),
+        published_at=row.get("published_at"),
+        published_by=row.get("published_by"),
     )
 
 
@@ -703,6 +878,7 @@ async def _import_one_phase2(
 @router.post("/import", operation_id="importImages")
 async def import_images(
     request: Request,
+    user: Dependencies.User,
     folder: str = Form("default"),
     images: list[UploadFile] = Form(default=[]),
 ):
@@ -732,7 +908,9 @@ async def import_images(
             raise HTTPException(413, f"{upload.filename}: file exceeds 25 MB limit")
         payload.append((upload.filename or "image", data))
 
-    _pg_execute(pool, "INSERT INTO folders (name) VALUES (%s) ON CONFLICT DO NOTHING", (folder,))
+    folder = normalize_folder_name(folder)
+    owner = user.email
+    ensure_folder(pool, folder, owner=owner, created_by=owner)
 
     async def event_generator():
         import re
@@ -745,8 +923,9 @@ async def import_images(
                 ext = _ext_from_filename(orig_name)
                 batch_id = uuid.uuid4().hex[:8]
                 filename = f"{stem}{ext}"
-                volume_path = f"{cfg.vision_volume}/{folder}/{batch_id}/{filename}"
-                thumb_path = f"{cfg.vision_volume}/{folder}/{batch_id}/thumb.webp"
+                batch_dir = f"{cfg.user_root(owner)}/{batch_id}"
+                volume_path = f"{batch_dir}/{filename}"
+                thumb_path = f"{batch_dir}/thumb.webp"
 
                 user_ws.files.upload(volume_path, BytesIO(data), overwrite=True)
                 user_ws.files.upload(thumb_path, BytesIO(ImageGen.make_thumbnail_bytes(data)), overwrite=True)
@@ -755,9 +934,10 @@ async def import_images(
                     pool,
                     """INSERT INTO batch_runs
                        (batch_id, batch_name, batch_mode, status, created_at,
-                        total_images, successful_images, output_volume_path, folder)
-                       VALUES (%s, %s, 'single', 'completed', NOW(), 1, 1, %s, %s)""",
-                    (batch_id, f"Imported: {orig_name[:90]}", f"{cfg.vision_volume}/{folder}/{batch_id}", folder),
+                        total_images, successful_images, output_volume_path, folder,
+                        owner_email, created_by)
+                       VALUES (%s, %s, 'single', 'completed', NOW(), 1, 1, %s, %s, %s, %s)""",
+                    (batch_id, f"Imported: {orig_name[:90]}", batch_dir, folder, owner, owner),
                 )
                 _pg_execute(
                     pool,

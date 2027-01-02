@@ -1,6 +1,8 @@
 import { ReactNode, useRef, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { Eye, Images, Sparkles, Search, X, ImagePlus, Settings as SettingsIcon } from "lucide-react";
+import { Eye, Images, Sparkles, Search, X, ImagePlus, Settings as SettingsIcon, UserRound } from "lucide-react";
+import { useMe } from "@/lib/api";
+import { shortName } from "@/lib/user";
 
 export type SearchMode = "semantic" | "fts";
 
@@ -80,7 +82,7 @@ export function Navbar({ leftContent, rightContent, searchQuery: externalQuery, 
           <div className="relative">
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <input
-              className="pl-8 pr-24 py-1.5 text-sm border rounded-md bg-background w-64 focus:w-80 transition-all"
+              className="pl-8 pr-24 py-1.5 text-sm border rounded-md bg-background w-80 lg:w-96 focus:w-96 lg:focus:w-[28rem] transition-all"
               placeholder={mode === "semantic" ? "Search images by meaning..." : "Search images (text)..."}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -115,8 +117,29 @@ export function Navbar({ leftContent, rightContent, searchQuery: externalQuery, 
           )}
         </form>
         {rightContent}
+        <SignedInAs />
       </div>
     </header>
+  );
+}
+
+/** Who the app thinks you are (from the Apps proxy), with an Admin badge for admins. */
+function SignedInAs() {
+  const { data } = useMe();
+  const me = data?.data;
+  if (!me) return null;
+  return (
+    <div
+      className="flex items-center gap-1.5 shrink-0 text-sm text-muted-foreground"
+      title={`Signed in as ${me.email}${me.is_admin ? " (admin)" : ""}`}
+    >
+      <UserRound className="h-4 w-4" />
+      <span className="hidden lg:inline">Signed in as</span>
+      <span className="font-medium text-foreground max-w-40 truncate">{shortName(me.email)}</span>
+      {me.is_admin && (
+        <span className="rounded border px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide">Admin</span>
+      )}
+    </div>
   );
 }
 

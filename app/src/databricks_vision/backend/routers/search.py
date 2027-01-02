@@ -1,4 +1,7 @@
-"""Search endpoints — semantic (SigLIP cosine) and FTS, plus by-image / similar-to-row."""
+"""Search endpoints — semantic (SigLIP cosine) and FTS, plus by-image / similar-to-row.
+
+Every search covers only images the caller can see (core/_access.py): `scope=all` (default) is
+their own images plus everything in Shared; `mine` and `shared` narrow it to one side."""
 from __future__ import annotations
 
 import asyncio
@@ -11,18 +14,32 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from ..core import Dependencies
+from ..core._access import VISIBLE_SQL, CurrentUser, require_visible_image
 from ..models import SearchResponse, SearchResultItem
 
 router = APIRouter(tags=["search"])
 
 
-def _pg_fetch(pool: ConnectionPool, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+def _pg_fetch(pool: ConnectionPool, sql: str, params: tuple | dict = ()) -> list[dict[str, Any]]:
     with pool.connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(sql, params)
             rows = cur.fetchall() if cur.description else []
         conn.commit()
     return [dict(r) for r in rows]
+
+
+_SCOPES = {
+    "all": VISIBLE_SQL,
+    "mine": "br.owner_email = %(me)s",
+    "shared": "g.shared_folder IS NOT NULL",
+}
+
+
+def _scope_sql(scope: str) -> str:
+    if scope not in _SCOPES:
+        raise HTTPException(400, "scope must be 'all', 'mine' or 'shared'")
+    return _SCOPES[scope]
 
 
 # --- FTS (legacy / opt-in via mode=fts) ---
@@ -48,14 +65,17 @@ _FTS_SQL = f"""
         g.thumbnail_path,
         br.batch_name,
         br.batch_mode,
-        ts_rank({_DOC_EXPR}, to_tsquery('english', %s)) AS score
+        br.owner_email,
+        g.shared_folder,
+        ts_rank({_DOC_EXPR}, to_tsquery('english', %(q)s)) AS score
     FROM generated_images g
     JOIN batch_runs br ON br.batch_id = g.batch_id
     WHERE
         g.status = 'success'
-        AND {_DOC_EXPR} @@ to_tsquery('english', %s)
+        AND {_DOC_EXPR} @@ to_tsquery('english', %(q)s)
+        AND {{scope}}
     ORDER BY score DESC
-    LIMIT %s
+    LIMIT %(limit)s
 """
 
 
@@ -85,14 +105,17 @@ _SEMANTIC_SQL = """
         g.thumbnail_path,
         br.batch_name,
         br.batch_mode,
-        1 - (g.embedding <=> %s::vector) AS score
+        br.owner_email,
+        g.shared_folder,
+        1 - (g.embedding <=> %(emb)s::vector) AS score
     FROM generated_images g
     JOIN batch_runs br ON br.batch_id = g.batch_id
     WHERE g.status = 'success'
       AND g.embedding IS NOT NULL
+      AND {scope}
       {extra_where}
-    ORDER BY g.embedding <=> %s::vector
-    LIMIT %s
+    ORDER BY g.embedding <=> %(emb)s::vector
+    LIMIT %(limit)s
 """
 
 
@@ -100,15 +123,17 @@ def _semantic_query(
     pool: ConnectionPool,
     embedding: list[float],
     limit: int,
+    user: CurrentUser,
+    scope: str = "all",
     exclude: tuple[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     extra_where = ""
-    params: list[Any] = [embedding]
+    params: dict[str, Any] = {"emb": embedding, "limit": limit, "me": user.email}
     if exclude:
-        extra_where = "AND NOT (g.batch_id = %s AND g.id = %s)"
-        params.extend([exclude[0], exclude[1]])
-    params.extend([embedding, limit])
-    rows = _pg_fetch(pool, _SEMANTIC_SQL.format(extra_where=extra_where), tuple(params))
+        extra_where = "AND NOT (g.batch_id = %(ex_batch)s AND g.id = %(ex_id)s)"
+        params.update(ex_batch=exclude[0], ex_id=exclude[1])
+    sql = _SEMANTIC_SQL.format(scope=_scope_sql(scope), extra_where=extra_where)
+    rows = _pg_fetch(pool, sql, params)
     return [r for r in rows if (r.get("score") or 0) >= _SIM_FLOOR]
 
 
@@ -131,7 +156,9 @@ async def search_images(
     request: Request,
     q: str,
     db: Dependencies.DB,
+    user: Dependencies.User,
     mode: str = "semantic",
+    scope: str = "all",
     limit: int = 40,
 ):
     """Text → image search. `mode=semantic` (default) runs SigLIP cosine over the
@@ -144,7 +171,8 @@ async def search_images(
         tsquery = _build_prefix_query(q)
         if not tsquery:
             return SearchResponse(results=[], query=q)
-        rows = _pg_fetch(db, _FTS_SQL, (tsquery, tsquery, limit))
+        sql = _FTS_SQL.format(scope=_scope_sql(scope))
+        rows = _pg_fetch(db, sql, {"q": tsquery, "limit": limit, "me": user.email})
         return SearchResponse(results=[_row_to_item(r) for r in rows], query=q)
 
     # Semantic path: embed the query text, run cosine over generated_images.embedding.
@@ -153,7 +181,7 @@ async def search_images(
         embedding = await asyncio.to_thread(vw.embed_text, q.strip())
     except Exception as exc:
         raise HTTPException(503, f"Embedding endpoint unavailable: {exc}")
-    rows = _semantic_query(db, embedding, limit)
+    rows = _semantic_query(db, embedding, limit, user, scope)
     return SearchResponse(results=[_row_to_item(r) for r in rows], query=q)
 
 
@@ -161,7 +189,9 @@ async def search_images(
 async def search_by_image(
     request: Request,
     db: Dependencies.DB,
+    user: Dependencies.User,
     image: UploadFile,
+    scope: str = "all",
     limit: int = 40,
 ):
     """Image → image similarity search. Embed the uploaded image with SigLIP, run cosine."""
@@ -175,7 +205,7 @@ async def search_by_image(
     except Exception as exc:
         raise HTTPException(503, f"Embedding endpoint unavailable: {exc}")
 
-    rows = _semantic_query(db, embedding, limit)
+    rows = _semantic_query(db, embedding, limit, user, scope)
     label = image.filename or "uploaded image"
     return SearchResponse(results=[_row_to_item(r) for r in rows], query=label)
 
@@ -186,10 +216,13 @@ async def search_similar(
     batch_id: str,
     image_id: int,
     db: Dependencies.DB,
+    user: Dependencies.User,
+    scope: str = "all",
     limit: int = 40,
 ):
     """Find images similar to an existing gallery row using its stored embedding.
     Falls back to embedding the image bytes on demand if the row's embedding is null."""
+    require_visible_image(db, user, batch_id, image_id)
     rows = _pg_fetch(
         db,
         "SELECT image_name, volume_path, embedding FROM generated_images WHERE batch_id = %s AND id = %s",
@@ -213,6 +246,6 @@ async def search_similar(
         except Exception as exc:
             raise HTTPException(503, f"Could not compute embedding for source: {exc}")
 
-    matches = _semantic_query(db, embedding, limit, exclude=(batch_id, image_id))
+    matches = _semantic_query(db, embedding, limit, user, scope, exclude=(batch_id, image_id))
     label = src.get("image_name") or f"{batch_id}/{image_id}"
     return SearchResponse(results=[_row_to_item(r) for r in matches], query=label)

@@ -4,6 +4,7 @@ from typing import Annotated, TypeAlias
 
 from psycopg_pool import ConnectionPool
 
+from ._access import CurrentUserDependency
 from ._defaults import ConfigDependency, ClientDependency, UserWorkspaceClientDependency
 from ._database import _DatabasePoolDependency
 from ._headers import HeadersDependency
@@ -33,3 +34,6 @@ class Dependencies:
 
     DB: TypeAlias = DatabasePoolDependency
     """Lakebase (PostgreSQL) connection pool (psycopg v3 ConnectionPool)."""
+
+    User: TypeAlias = CurrentUserDependency
+    """The signed-in user (email + is_admin), from X-Forwarded-Email. See core/_access.py."""

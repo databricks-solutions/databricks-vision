@@ -24,12 +24,19 @@ from tests.integration.conftest import execute, fetch
 pytestmark = pytest.mark.integration
 
 
-def _seed_batch(db, batch_id: str, *, mode: str = "single", folder: str = "default", images: int = 2) -> None:
+# The identity requests without an X-Forwarded-Email header resolve to (tests/fakes.py).
+TESTER = "tester@example.com"
+
+
+def _seed_batch(
+    db, batch_id: str, *, mode: str = "single", folder: str = "default", images: int = 2,
+    owner: str | None = TESTER,
+) -> None:
     execute(
         db,
-        "INSERT INTO batch_runs (batch_id, batch_name, batch_mode, input_volume_path, prompt_template, status, folder)"
-        " VALUES (%s, %s, %s, '', 'a prompt', 'succeeded', %s)",
-        (batch_id, f"batch {batch_id}", mode, folder),
+        "INSERT INTO batch_runs (batch_id, batch_name, batch_mode, input_volume_path, prompt_template, status, folder,"
+        " owner_email) VALUES (%s, %s, %s, '', 'a prompt', 'succeeded', %s, %s)",
+        (batch_id, f"batch {batch_id}", mode, folder, owner),
     )
     for i in range(1, images + 1):
         execute(
@@ -276,7 +283,7 @@ def _generate(app, db, mode: str, kit_id: int | None, kit_rules: str | None) -> 
     asyncio.run(_save_and_analyze(
         SimpleNamespace(app=app), app.state.workspace_client, _FakeAnalyzer(), _png(), ".png",
         f"a {mode} prompt", "default", mode, _TOOL_META,
-        scoring=scoring_criteria(kit_rules, mode), brand_kit_id=kit_id,
+        scoring=scoring_criteria(kit_rules, mode), brand_kit_id=kit_id, owner=TESTER,
     ))
     (batch_id,) = {r["batch_id"] for r in fetch(db, "SELECT batch_id FROM batch_runs")} - before
     return batch_id
@@ -397,7 +404,7 @@ def test_generate_rejects_a_bad_brand_kit_id(db_client):
 
 def test_folder_lifecycle(db_client, db, fake_ws):
     folders = db_client.get("/api/folders").json()
-    assert [(f["name"], f["image_count"]) for f in folders] == [("default", 0)]
+    assert [(f["name"], f["image_count"]) for f in folders if not f["shared"]] == [("default", 0)]
 
     r = db_client.post("/api/folders", json={"name": "Summer Campaign"})
     assert r.status_code == 200 and r.json()["name"] == "summer_campaign"
@@ -405,7 +412,7 @@ def test_folder_lifecycle(db_client, db, fake_ws):
     assert db_client.post("/api/folders", json={"name": "summer campaign"}).json()["id"] == r.json()["id"]
 
     _seed_batch(db, "aaaa0001", folder="summer_campaign", images=3)
-    counts = {f["name"]: f["image_count"] for f in db_client.get("/api/folders").json()}
+    counts = {f["name"]: f["image_count"] for f in db_client.get("/api/folders").json() if not f["shared"]}
     assert counts == {"default": 0, "summer_campaign": 2}  # only status='success' rows count
 
     assert db_client.delete("/api/folders/default").status_code == 400

@@ -4,6 +4,7 @@
  * exact copy, a brand kit and a format. The parent streams POST /api/compose into its results.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
+import { folderLabel } from "@/lib/user";
 import type { FolderOut, ImageModelOut, StyleGuidelineOut } from "@/lib/api";
 import { useListFormatPresets } from "@/lib/api";
 import { CHECKERBOARD_STYLE, DEFAULT_QUALITIES } from "@/lib/image-models";
@@ -322,8 +323,8 @@ export function ComposeForm({
         <Select value={folder} onValueChange={setFolder}>
           <SelectTrigger><SelectValue /></SelectTrigger>
           <SelectContent>
-            {folders.map((f) => (<SelectItem key={f.name} value={f.name}>{f.name}</SelectItem>))}
-            {folders.length === 0 && <SelectItem value="default">default</SelectItem>}
+            {folders.map((f) => (<SelectItem key={f.name} value={f.name}>{folderLabel(f.name)}</SelectItem>))}
+            {folders.length === 0 && <SelectItem value="default">{folderLabel("default")}</SelectItem>}
           </SelectContent>
         </Select>
       </div>
